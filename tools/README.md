@@ -242,13 +242,16 @@ comment doesn't replace an earlier change request.
 
 Where each session runs is worked out on every pass rather than recorded: `claude
 agents --json` lists the running sessions and their processes, and each process
-is traced up to the tmux pane it runs under, on every tmux server in the socket
-directory (`$TMUX_TMPDIR`, or `$PR_WATCH_TMUX_SOCKETS` as a colon-separated list).
+is traced up to the tmux pane it runs under, on every tmux server whose socket is
+in `$TMUX_TMPDIR/tmux-<uid>` (`/tmp` when unset). `$PR_WATCH_TMUX_SOCKETS`, a
+colon-separated list of socket paths, replaces that scan.
 A session that exits, moves to another pane, or is replaced by `/clear` or
 `/branch` takes its count with it on the next pass, and a resumed session brings
 it back wherever it now runs. Counts are summed over every session in a window,
-including a nested `claude -p` run from a session's shell. If `claude agents`
-fails, markers are left as they are and a warning goes to stderr. Sessions
+including a nested `claude -p` run from a session's shell; a session counts once
+per window. If `claude agents` fails or its output has an unexpected shape,
+markers are left as they are and a warning goes to stderr. Event data is stored
+with long strings truncated and nesting cut at 32 levels. Sessions
 outside tmux get no marker; their events wait in the inbox.
 
 ```
