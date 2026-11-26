@@ -221,10 +221,9 @@ def live_sessions() -> dict[int, str]:
         raise RuntimeError(out.stderr.strip() or f"exit {out.returncode}")
     agents = json.loads(out.stdout)
     # A changed shape must not read as "no sessions", which would clear every marker.
-    if not isinstance(agents, list) or not all(isinstance(a, dict) for a in agents):
+    # Background sessions have no pid, so only sessionId is required of every entry.
+    if not isinstance(agents, list) or not all(isinstance(a, dict) and "sessionId" in a for a in agents):
         raise ValueError("`claude agents --json` is not a list of sessions")
-    if agents and not any("pid" in a and "sessionId" in a for a in agents):
-        raise ValueError("`claude agents --json` entries have no pid and sessionId")
     return {
         a["pid"]: a["sessionId"]
         for a in agents if isinstance(a.get("pid"), int) and isinstance(a.get("sessionId"), str) and a["sessionId"]
