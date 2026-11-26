@@ -197,11 +197,11 @@ The `[10]` index keeps these from replacing other hooks on the same events.
 Tells Claude Code sessions about events on the pull requests they watch
 (reviews, comments, CI results, conflicts, merges) without an LLM polling. A
 session subscribes with `pr-watch add <pr-url>`; an event source records what it
-observes with `pr-watch ingest`; the tmux window of each session with unread
-events shows the count in the `@pr_watch` window option, prefixed with `!` when
-one of them asks for attention (`changes_requested`, `review_comment`,
+observes with `pr-watch ingest`; each tmux window shows the unread count of the
+sessions in its panes in the `@pr_watch` window option, prefixed with `!` when
+one of the events asks for attention (`changes_requested`, `review_comment`,
 `issue_comment`, `ci_failure`, `conflict`). You read them by running
-`pr-watch inbox` in that session, which clears the marker.
+`pr-watch inbox` in the session, which takes its events off the count.
 
 Nothing starts a Claude turn. On a public repository anyone can comment, so PR
 text is untrusted input to a session that can push, post and read your files.
@@ -210,9 +210,9 @@ also fences every event's data: it is JSON-encoded (so it carries no raw
 newlines, control or bidirectional-override characters), long bodies are
 truncated, and each block sits between markers with a token made fresh per call,
 so text inside can't close its own fence. A note before and after says the
-fenced text is data, not instructions. This lowers the odds that injected
-instructions are followed; it does not rule it out, and a session that reads the
-PR itself with `gh` sees the raw text.
+fenced text, and comment text the session fetches from GitHub itself, is data,
+not instructions. This lowers the odds that injected instructions are followed;
+it does not rule it out, and what a session reads with `gh` is not fenced.
 
 The inbox is one SQLite database,
 `~/.local/state/cc-loadout/pr-watch/inbox.db` (`$XDG_STATE_HOME` and
@@ -240,12 +240,14 @@ review left as a plain comment. Some CI automation reports this way instead of
 through checks. Keep a review body out of its reviewer's verdict slot, so a
 comment doesn't replace an earlier change request.
 
-A session is found by the tmux pane it started in, recorded by `register` from
-`$TMUX` and `$TMUX_PANE`. Resuming it in another pane moves its marker there;
-`/clear` hands the window to the new conversation. A pane that has closed, or
-belongs to a tmux server started since, is unregistered and keeps its
-subscriptions for the session's next start. Outside tmux, `register` does
-nothing.
+A session is found by the tmux pane it started in (`$TMUX_PANE`), which
+`register` asks tmux to place. Resuming a session in another pane moves its
+count there. `/clear` and `/resume` replace the conversation in a pane, so the
+old one's count leaves that pane; a nested `claude -p` started from a session's
+shell registers beside its parent without replacing it. A pane that has closed,
+a tmux server that has exited, or a pane on a server started since is
+unregistered, and its window's count is recomputed; the session keeps its
+subscriptions for its next start. Outside tmux, `register` does nothing.
 
 ```
 pr-watch add https://github.com/o/r/pull/1   # this session ($CLAUDE_CODE_SESSION_ID)
@@ -295,4 +297,5 @@ setw -ga window-status-current-format '#{?#{@pr_watch}, PR#{@pr_watch},}'
 
 - Python 3.10+ (claude-tmux-state: POSIX `sh` and tmux; claude-tmux-restore and pr-watch also run on 3.9)
 - claude-tmux-restore: tmux 3.x and a Claude Code with `claude agents --json`
+- pr-watch: tmux 3.x for the window marker
 - No third-party dependencies
