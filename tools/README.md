@@ -194,13 +194,25 @@ The `[10]` index keeps these from replacing other hooks on the same events.
 
 ## pr-watch
 
-Delivers pull request events (reviews, comments, CI results, conflicts, merges)
-to the Claude Code sessions that subscribed to the PR, waking an idle session
-without an LLM polling. A session subscribes with `pr-watch add <pr-url>`; an
-event source records what it observes with `pr-watch ingest`; each session with
-new wake-worthy events gets a one-line doorbell message on its messaging socket
-(`$CLAUDE_CODE_MESSAGING_SOCKET`) telling it to run `pr-watch inbox`. The message
-carries no event data, so a lost or repeated doorbell is harmless.
+Tells Claude Code sessions about events on the pull requests they watch
+(reviews, comments, CI results, conflicts, merges) without an LLM polling. A
+session subscribes with `pr-watch add <pr-url>`; an event source records what it
+observes with `pr-watch ingest`; the tmux window of each session with unread
+events shows the count in the `@pr_watch` window option, prefixed with `!` when
+one of them asks for attention (`changes_requested`, `review_comment`,
+`issue_comment`, `ci_failure`, `conflict`). You read them by running
+`pr-watch inbox` in that session, which clears the marker.
+
+Nothing starts a Claude turn. On a public repository anyone can comment, so PR
+text is untrusted input to a session that can push, post and read your files.
+Reading it only in a turn you start keeps you there when it is read. `inbox`
+also fences every event's data: it is JSON-encoded (so it carries no raw
+newlines, control or bidirectional-override characters), long bodies are
+truncated, and each block sits between markers with a token made fresh per call,
+so text inside can't close its own fence. A note before and after says the
+fenced text is data, not instructions. This lowers the odds that injected
+instructions are followed; it does not rule it out, and a session that reads the
+PR itself with `gh` sees the raw text.
 
 The inbox is one SQLite database,
 `~/.local/state/cc-loadout/pr-watch/inbox.db` (`$XDG_STATE_HOME` and
@@ -213,25 +225,27 @@ Events are edge-detected and level-delivered:
 - An event is recorded once per natural key (`key`, unique within its PR), so a
   source can report the same review or check result on every poll.
 - Events in the first `ingest` run that reports a PR, or recorded before a
-  session subscribed, are history and are never delivered.
+  session subscribed, are history and are never shown.
 - `inbox` shows only events that are still current. An event about a head the PR
   has moved past is superseded. A `slot` names one thing whose successive results
   replace each other, such as one check (`ci:build`) or one reviewer's verdict
   (`review:<login>`); an event is superseded by a newer one in its slot on the
   current head. A CI failure on an old head reported after a success on the new
-  head does not wake anyone.
+  head is not shown.
 - Reading a merge or close unsubscribes the session from that PR.
 
-Only `changes_requested`, `review_comment` (an inline comment on the diff),
-`issue_comment`, `ci_failure` and `conflict` ring the doorbell; other kinds wait
-in the inbox. `issue_comment` is any top-level comment on the PR: a
-conversation comment, or the non-empty body of a review left as a plain comment.
-Some CI automation reports this way instead of through checks. Keep a review
-body out of its reviewer's verdict slot, so a comment doesn't replace an
-earlier change request. When a session exits, the next ring
-finds its socket gone and unregisters it, keeping its subscriptions; when it is
-resumed, `register` records the new socket and the next ingest rings it for
-anything it missed.
+`review_comment` is an inline comment on the diff. `issue_comment` is any
+top-level comment on the PR: a conversation comment, or the non-empty body of a
+review left as a plain comment. Some CI automation reports this way instead of
+through checks. Keep a review body out of its reviewer's verdict slot, so a
+comment doesn't replace an earlier change request.
+
+A session is found by the tmux pane it started in, recorded by `register` from
+`$TMUX` and `$TMUX_PANE`. Resuming it in another pane moves its marker there;
+`/clear` hands the window to the new conversation. A pane that has closed, or
+belongs to a tmux server started since, is unregistered and keeps its
+subscriptions for the session's next start. Outside tmux, `register` does
+nothing.
 
 ```
 pr-watch add https://github.com/o/r/pull/1   # this session ($CLAUDE_CODE_SESSION_ID)
@@ -241,10 +255,10 @@ pr-watch rm https://github.com/o/r/pull/1
 ```
 
 `ingest` reads one JSON object per line on stdin (the example below is wrapped
-for reading): a PR's current head and the events observed on it. A line that isn't valid UTF-8 JSON of this shape is
-skipped and reported.
-PR URLs are compared in one canonical form (lower case, no trailing path), in
-`add` and `rm` as well as `ingest`.
+for reading): a PR's current head and the events observed on it. A line that
+isn't valid UTF-8 JSON of this shape is skipped and reported. PR URLs are
+compared in one canonical form (lower case, no trailing path), in `add` and `rm`
+as well as `ingest`.
 
 ```json
 {"pr": "https://github.com/o/r/pull/1", "head": "abc123",
@@ -257,8 +271,8 @@ result does. A check run's id alone is not enough: a run reports several states
 over its life, and a re-requested run can be updated in place. The example keys
 on the run's id and its completion time. Among a slot's events on the current
 head, the one recorded last wins, and within one line that is the later entry
-in `events`, so list a slot's results oldest first. `slot` and `head` are optional; an empty string for either
-is rejected.
+in `events`, so list a slot's results oldest first. `slot` and `head` are
+optional; an empty string for either is rejected.
 
 No real event source is wired up yet; events come only from `ingest`.
 
@@ -270,8 +284,12 @@ Add a SessionStart hook group to `~/.claude/settings.json`:
 "SessionStart": [{ "matcher": "startup|resume|clear|compact", "hooks": [{ "type": "command", "timeout": 5, "command": "/path/to/cc-loadout/tools/pr-watch register" }] }]
 ```
 
-Delivery has been tested in auto-mode sessions, where the doorbell starts a turn
-in an idle session and the session runs `pr-watch inbox` on its own.
+Then show the marker in `~/.tmux.conf`, after any other window formats:
+
+```tmux
+setw -ga window-status-format '#{?#{@pr_watch}, #[fg=magenta]PR#{@pr_watch}#[default],}'
+setw -ga window-status-current-format '#{?#{@pr_watch}, PR#{@pr_watch},}'
+```
 
 ## Requirements
 
