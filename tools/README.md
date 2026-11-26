@@ -198,7 +198,7 @@ Tells Claude Code sessions about events on the pull requests they watch
 (reviews, comments, CI results, conflicts, merges) without an LLM polling. A
 session subscribes with `pr-watch add <pr-url>`; an event source records what it
 observes with `pr-watch ingest`; each tmux window shows the unread count of the
-sessions in its panes in the `@pr_watch` window option, prefixed with `!` when
+sessions running in it in the `@pr_watch` window option, prefixed with `!` when
 one of the events asks for attention (`changes_requested`, `review_comment`,
 `issue_comment`, `ci_failure`, `conflict`). You read them by running
 `pr-watch inbox` in the session, which takes its events off the count.
@@ -240,14 +240,16 @@ review left as a plain comment. Some CI automation reports this way instead of
 through checks. Keep a review body out of its reviewer's verdict slot, so a
 comment doesn't replace an earlier change request.
 
-A session is found by the tmux pane it started in (`$TMUX_PANE`), which
-`register` asks tmux to place. Resuming a session in another pane moves its
-count there. `/clear` and `/resume` replace the conversation in a pane, so the
-old one's count leaves that pane; a nested `claude -p` started from a session's
-shell registers beside its parent without replacing it. A pane that has closed,
-a tmux server that has exited, or a pane on a server started since is
-unregistered, and its window's count is recomputed; the session keeps its
-subscriptions for its next start. Outside tmux, `register` does nothing.
+Where each session runs is worked out on every pass rather than recorded: `claude
+agents --json` lists the running sessions and their processes, and each process
+is traced up to the tmux pane it runs under, on every tmux server in the socket
+directory (`$TMUX_TMPDIR`, or `$PR_WATCH_TMUX_SOCKETS` as a colon-separated list).
+A session that exits, moves to another pane, or is replaced by `/clear` or
+`/branch` takes its count with it on the next pass, and a resumed session brings
+it back wherever it now runs. Counts are summed over every session in a window,
+including a nested `claude -p` run from a session's shell. If `claude agents`
+fails, markers are left as they are and a warning goes to stderr. Sessions
+outside tmux get no marker; their events wait in the inbox.
 
 ```
 pr-watch add https://github.com/o/r/pull/1   # this session ($CLAUDE_CODE_SESSION_ID)
@@ -280,13 +282,7 @@ No real event source is wired up yet; events come only from `ingest`.
 
 ### Install
 
-Add a SessionStart hook group to `~/.claude/settings.json`:
-
-```json
-"SessionStart": [{ "matcher": "startup|resume|clear|compact", "hooks": [{ "type": "command", "timeout": 5, "command": "/path/to/cc-loadout/tools/pr-watch register" }] }]
-```
-
-Then show the marker in `~/.tmux.conf`, after any other window formats:
+No hook is needed. Show the marker in `~/.tmux.conf`, after any other window formats:
 
 ```tmux
 setw -ga window-status-format '#{?#{@pr_watch}, #[fg=magenta]PR#{@pr_watch}#[default],}'
@@ -297,5 +293,5 @@ setw -ga window-status-current-format '#{?#{@pr_watch}, PR#{@pr_watch},}'
 
 - Python 3.10+ (claude-tmux-state: POSIX `sh` and tmux; claude-tmux-restore and pr-watch also run on 3.9)
 - claude-tmux-restore: tmux 3.x and a Claude Code with `claude agents --json`
-- pr-watch: tmux 3.x for the window marker
+- pr-watch: tmux 3.x and a Claude Code with `claude agents --json`, for the window marker
 - No third-party dependencies

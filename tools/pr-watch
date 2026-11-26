@@ -2,9 +2,9 @@
 """Notify Claude Code sessions of events on the pull requests they watch.
 
 Sessions subscribe to PRs; an event source writes what it observes into a
-SQLite inbox, and the tmux window of each session with unread events shows a
-marker. Nothing starts a Claude turn: PR text can be written by anyone who can
-comment, so it is read only in a turn the user starts, by running
+SQLite inbox, and each tmux window running a session with unread events shows
+a marker. Nothing starts a Claude turn: PR text can be written by anyone who
+can comment, so it is read only in a turn the user starts, by running
 `pr-watch inbox`. See tools/README.md.
 """
 
@@ -20,23 +20,14 @@ import secrets
 import shutil
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
-import traceback
 from pathlib import Path
 
 SCHEMA_VERSION = 2
-SESSIONS = """
-CREATE TABLE sessions (
-    session_id  TEXT PRIMARY KEY,
-    tmux_socket TEXT,
-    tmux_pid    INTEGER,
-    pane        TEXT,
-    window      TEXT,
-    last_seen   REAL NOT NULL
-)"""
-SCHEMA = SESSIONS + """;
+SCHEMA = """
 CREATE TABLE subscriptions (
     session_id TEXT NOT NULL,
     pr_url     TEXT NOT NULL,
@@ -73,6 +64,7 @@ MARKER = "@pr_watch"
 ATTENTION_KINDS = {"changes_requested", "review_comment", "issue_comment", "ci_failure", "conflict"}
 TERMINAL_KINDS = {"merged", "closed"}
 TMUX_TIMEOUT = 2
+AGENTS_TIMEOUT = 10
 BODY_LIMIT = 4000
 PR_URL = re.compile(r"https?://([^/\s]+)/([^/\s]+)/([^/\s]+)/pull/(\d+)(?:[/?#]\S*)?")
 
@@ -138,10 +130,9 @@ def migrate(conn: sqlite3.Connection, version: int) -> None:
             if statement.strip():
                 conn.execute(statement)
     elif version == 1:
-        # Version 1 registered messaging sockets for a doorbell. The registry
-        # refills from the next SessionStart of each session.
-        conn.execute("DROP TABLE sessions")
-        conn.execute(SESSIONS)
+        # Version 1 registered messaging sockets for a doorbell; sessions are
+        # now found from the live process list instead.
+        conn.execute("DROP TABLE IF EXISTS sessions")
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
@@ -192,27 +183,56 @@ def pending(conn: sqlite3.Connection, session: str) -> list[sqlite3.Row]:
     return conn.execute(PENDING, {"session": session}).fetchall()
 
 
-def tmux_bin() -> str:
-    return shutil.which("tmux") or "tmux"
-
-
 def tmux(socket_path: str, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [tmux_bin(), "-S", socket_path, *args], capture_output=True, text=True, timeout=TMUX_TIMEOUT,
+        [shutil.which("tmux") or "tmux", "-S", socket_path, *args],
+        capture_output=True, text=True, timeout=TMUX_TIMEOUT,
     )
 
 
-def server_gone(sock: str) -> bool:
-    """True when nothing listens on the socket, as opposed to a slow or busy server."""
+def tmux_sockets() -> list[str]:
+    """Every tmux server socket of this user, or $PR_WATCH_TMUX_SOCKETS (colon-separated)."""
+    if os.environ.get("PR_WATCH_TMUX_SOCKETS"):
+        return [s for s in os.environ["PR_WATCH_TMUX_SOCKETS"].split(":") if s]
+    base = Path(os.environ.get("TMUX_TMPDIR") or "/tmp") / f"tmux-{os.getuid()}"
+    try:
+        return sorted(str(p) for p in base.iterdir() if stat.S_ISSOCK(p.lstat().st_mode))
+    except OSError:
+        return []
+
+
+def listening(sock: str) -> bool:
+    """Whether a tmux server answers on the socket; much cheaper than running tmux."""
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(TMUX_TIMEOUT)
             s.connect(sock)
-    except (FileNotFoundError, ConnectionRefusedError):
-        return True
     except OSError:
         return False
-    return False
+    return True
+
+
+def live_sessions() -> dict[int, str]:
+    """Process id to session id of every running Claude Code session, from `claude agents`."""
+    claude = shutil.which("claude") or "/opt/homebrew/bin/claude"
+    out = subprocess.run([claude, "agents", "--json"], capture_output=True, text=True, timeout=AGENTS_TIMEOUT)
+    if out.returncode != 0:
+        raise RuntimeError(out.stderr.strip() or f"exit {out.returncode}")
+    agents = json.loads(out.stdout)
+    return {
+        a["pid"]: a["sessionId"]
+        for a in agents if isinstance(a, dict) and isinstance(a.get("pid"), int) and a.get("sessionId")
+    }
+
+
+def process_parents() -> dict[int, int]:
+    ps = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, check=True).stdout
+    parents = {}
+    for line in ps.splitlines():
+        fields = line.split()
+        if len(fields) == 2:
+            parents[int(fields[0])] = int(fields[1])
+    return parents
 
 
 def marker_value(live: list[sqlite3.Row]) -> str:
@@ -223,74 +243,51 @@ def marker_value(live: list[sqlite3.Row]) -> str:
     return ("!" if urgent else "") + str(len(live))
 
 
-def unregister(conn: sqlite3.Connection, row: sqlite3.Row, why: str) -> None:
-    # Keeps subscriptions: the session's next SessionStart registers it again.
-    with transaction(conn):
-        conn.execute(
-            "UPDATE sessions SET pane = NULL, window = NULL WHERE session_id = ? AND pane = ?",
-            (row["session_id"], row["pane"]),
-        )
-    log(f"mark {row['session_id']}: {why}, unregistered")
+def mark_windows(conn: sqlite3.Connection) -> int:
+    """Show each window's unread count, summed over the Claude sessions running in it.
 
-
-def mark_windows(conn: sqlite3.Connection, left: list[tuple] = ()) -> int:
-    """Show each window's unread count, summed over the sessions in its panes.
-
-    `left` holds (socket, server pid, window) for windows a session just left,
-    so their count is recomputed even with no session remaining there.
-    Returns the number of windows now showing a count.
+    Where sessions are is worked out afresh on every pass, from the running
+    processes, so a session that moved, exited, was cleared or branched needs
+    no bookkeeping. Returns the number of windows showing a count.
     """
-    by_socket: dict[str, list[sqlite3.Row]] = {}
-    for row in conn.execute("SELECT * FROM sessions WHERE pane IS NOT NULL").fetchall():
-        by_socket.setdefault(row["tmux_socket"], []).append(row)
-    for sock, _, _ in left:
-        by_socket.setdefault(sock, [])
-    return sum(
-        mark_server(conn, sock, rows, [(pid, w) for s, pid, w in left if s == sock])
-        for sock, rows in by_socket.items()
-    )
-
-
-def mark_server(conn: sqlite3.Connection, sock: str, rows: list[sqlite3.Row], left: list[tuple]) -> int:
     try:
-        panes = tmux(sock, "list-panes", "-a", "-F", "#{pid}\t#{pane_id}\t#{window_id}")
-    except (OSError, subprocess.TimeoutExpired) as e:
-        log(f"mark {sock}: {e!r}, skipped")
+        sessions, parents = live_sessions(), process_parents()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
+        # Leave every marker as it is rather than clear them all.
+        print(f"pr-watch: can't list Claude sessions ({e}); windows not updated", file=sys.stderr)
+        log(f"mark: can't list Claude sessions: {e}")
         return 0
-    if panes.returncode != 0:
-        if server_gone(sock):
-            for row in rows:
-                unregister(conn, row, "tmux server gone")
-        else:
-            log(f"mark {sock}: {panes.stderr.strip()}, skipped")
-        return 0
-    pane_window, server_pid = {}, None
-    for line in panes.stdout.splitlines():
-        pid, pane, window = line.split("\t")
-        server_pid, pane_window[pane] = int(pid), window
-    # Window ids, like pane ids, restart with each server: one recorded under
-    # another server instance names a stranger's window.
-    windows: dict[str, list[sqlite3.Row]] = {w: [] for pid, w in left if pid == server_pid and w}
-    for row in rows:
-        if row["tmux_pid"] != server_pid or row["pane"] not in pane_window:
-            unregister(conn, row, f"pane {row['pane']} gone")
-            if row["tmux_pid"] == server_pid and row["window"]:
-                windows.setdefault(row["window"], [])
+    pane_window: dict[int, tuple[str, str]] = {}
+    shown: dict[tuple[str, str], str] = {}
+    for sock in tmux_sockets():
+        # Exited servers leave their socket files behind, often many of them.
+        if not listening(sock):
             continue
-        window = pane_window[row["pane"]]
-        if window != row["window"]:
-            # join-pane and break-pane move panes between windows.
-            if row["window"]:
-                windows.setdefault(row["window"], [])
-            with transaction(conn):
-                conn.execute("UPDATE sessions SET window = ? WHERE session_id = ?", (window, row["session_id"]))
-        windows.setdefault(window, []).extend(e for e in pending(conn, row["session_id"]) if e["live"])
+        try:
+            panes = tmux(sock, "list-panes", "-a", "-F", "#{pane_pid}\t#{window_id}\t#{@pr_watch}")
+        except (OSError, subprocess.TimeoutExpired) as e:
+            log(f"mark {sock}: {e!r}, skipped")
+            continue
+        if panes.returncode != 0:
+            continue  # a socket file left by a server that has exited
+        for line in panes.stdout.splitlines():
+            fields = line.split("\t")
+            if len(fields) == 3 and fields[0].isdigit():
+                pane_window[int(fields[0])] = (sock, fields[1])
+                shown[(sock, fields[1])] = fields[2]
+    counts: dict[tuple[str, str], list[sqlite3.Row]] = {}
+    for pid, session in sessions.items():
+        walk = pid
+        while walk > 1 and walk not in pane_window:
+            walk = parents.get(walk, 1)
+        if walk in pane_window:
+            counts.setdefault(pane_window[walk], []).extend(e for e in pending(conn, session) if e["live"])
     marked = 0
-    existing = set(pane_window.values())
-    for window, live in windows.items():
-        if window not in existing:
+    for (sock, window), current in shown.items():
+        value = marker_value(counts.get((sock, window), []))
+        marked += bool(value)
+        if value == current:
             continue
-        value = marker_value(live)
         args = ["set", "-w", "-t", window, MARKER, value] if value else ["set", "-wu", "-t", window, MARKER]
         try:
             result = tmux(sock, *args)
@@ -299,60 +296,7 @@ def mark_server(conn: sqlite3.Connection, sock: str, rows: list[sqlite3.Row], le
             continue
         if result.returncode != 0:
             log(f"mark {sock} {window}: {result.stderr.strip()}, skipped")
-            continue
-        marked += bool(value)
     return marked
-
-
-def cmd_register(opts) -> int:
-    """SessionStart hook: record this session's tmux pane. Never fails."""
-    try:
-        hook = {}
-        if not sys.stdin.isatty():
-            with contextlib.suppress(ValueError):
-                hook = json.loads(sys.stdin.read() or "{}")
-        hook = hook if isinstance(hook, dict) else {}
-        session = opts.session or hook.get("session_id") or os.environ.get("CLAUDE_CODE_SESSION_ID")
-        pane = os.environ.get("TMUX_PANE")
-        if not session or not pane or not os.environ.get("TMUX"):
-            return 0
-        # Without -S, tmux reaches this pane's server through $TMUX.
-        where = subprocess.run(
-            [tmux_bin(), "display", "-p", "-t", pane, "#{socket_path}\t#{pid}\t#{window_id}"],
-            capture_output=True, text=True, timeout=TMUX_TIMEOUT,
-        )
-        parts = where.stdout.rstrip("\n").split("\t")
-        if where.returncode != 0 or len(parts) != 3 or not parts[1].isdigit():
-            log(f"register {session}: can't place pane {pane}: {where.stderr.strip()!r}")
-            return 0
-        sock, pid, window = parts[0], int(parts[1]), parts[2]
-        conn = connect()
-        left = []
-        with transaction(conn):
-            old = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (session,)).fetchone()
-            if old and old["pane"] and (old["tmux_socket"], old["pane"]) != (sock, pane):
-                left.append((old["tmux_socket"], old["tmux_pid"], old["window"]))
-            if hook.get("source") in ("clear", "resume"):
-                # The pane's conversation was replaced in place; its old id's
-                # events can't be read from here. A nested `claude -p` starts
-                # with source "startup" and leaves its parent registered.
-                conn.execute(
-                    "UPDATE sessions SET pane = NULL, window = NULL"
-                    " WHERE tmux_socket = ? AND pane = ? AND session_id <> ?",
-                    (sock, pane, session),
-                )
-            conn.execute(
-                """INSERT INTO sessions (session_id, tmux_socket, tmux_pid, pane, window, last_seen)
-                   VALUES (?, ?, ?, ?, ?, ?)
-                   ON CONFLICT (session_id) DO UPDATE SET
-                     tmux_socket = excluded.tmux_socket, tmux_pid = excluded.tmux_pid,
-                     pane = excluded.pane, window = excluded.window, last_seen = excluded.last_seen""",
-                (session, sock, pid, pane, window, time.time()),
-            )
-        mark_windows(conn, left)
-    except (Exception, SystemExit):
-        log("register failed:\n" + traceback.format_exc())
-    return 0
 
 
 def cmd_add(opts) -> int:
@@ -405,6 +349,8 @@ def parse_observation(line: str) -> tuple[str, str | None, list[dict]]:
             raise ValueError("each event must be an object")
         for field in ("kind", "key", "slot", "head"):
             text_field(e.get(field), f"event {field}", required=field in ("kind", "key"))
+        # Data `inbox` couldn't render would block that inbox; refuse it here.
+        json.dumps(clip(e.get("data", {})))
     return text_field(canonical_pr(obs.get("pr")), "pr", required=True), head, events
 
 
@@ -476,6 +422,8 @@ def cmd_inbox(opts) -> int:
     with transaction(conn):
         rows = pending(conn, session)
         live = [r for r in rows if r["live"]]
+        # Rendered before anything is marked read, so a failure loses nothing.
+        text = envelope(live)
         if not opts.peek:
             now = time.time()
             conn.executemany(
@@ -484,9 +432,9 @@ def cmd_inbox(opts) -> int:
             )
             for url in {r["pr_url"] for r in live if r["kind"] in TERMINAL_KINDS}:
                 conn.execute("DELETE FROM subscriptions WHERE session_id = ? AND pr_url = ?", (session, url))
+    print(text)
     if not opts.peek:
         mark_windows(conn)
-    print(envelope(live))
     return 0
 
 
@@ -545,7 +493,6 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--session", help="Claude session id (default: $CLAUDE_CODE_SESSION_ID)")
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("register", help="record this session's tmux pane (SessionStart hook)")
     for name, helptext in (("add", "subscribe to PRs"), ("rm", "unsubscribe from PRs")):
         p = sub.add_parser(name, help=helptext)
         p.add_argument("pr", nargs="+", help="pull request URL")
@@ -556,7 +503,6 @@ def main() -> int:
     inbox.add_argument("--peek", action="store_true", help="don't mark them read")
     opts = parser.parse_args()
     return {
-        "register": cmd_register,
         "add": cmd_add,
         "rm": cmd_rm,
         "list": cmd_list,
