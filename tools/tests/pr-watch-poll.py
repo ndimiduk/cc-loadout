@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 PW = os.environ.get("PW") or str(Path(__file__).resolve().parent.parent / "pr-watch")
@@ -21,11 +22,13 @@ W = Path(tempfile.mkdtemp(prefix="agent-prw-poll."))
 # variables, using the states in gh-prs.json; gh-raw.json replaces the
 # whole response, as gh prints GitHub's error body for a failed request.
 FAKE_GH = """#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, time
 w = os.environ["FAKE_DIR"]
 args = sys.argv[1:]
 with open(os.path.join(w, "gh-calls"), "a") as f:
     f.write(json.dumps(args) + "\\n")
+while os.path.exists(os.path.join(w, "gh-hold")):
+    time.sleep(0.05)
 if os.path.exists(os.path.join(w, "gh-fail")):
     sys.stderr.write("gh: network down\\n"); sys.exit(1)
 if os.path.exists(os.path.join(w, "gh-raw.json")):
@@ -139,6 +142,7 @@ query = next(a for a in call if a.startswith("query="))
 check("owner and repo passed as variables", ("o0=o" in call, "r0=r" in call, "n0=1" in call), (True, True, True))
 check("query refers to the variables", "repository(owner: $o0, name: $r0)" in query, True)
 check("hostname passed to gh", call[call.index("--hostname") + 1], "github.com")
+check("query asks for the run's triggering event", "workflowRun { event workflow { name } }" in query, True)
 
 # Comments: others' mark, the viewer's own don't, an edit replaces the earlier version.
 a["comments"]["nodes"] += [comment("c1"), comment("c2", who="me")]
@@ -351,6 +355,35 @@ poll()
 pw("--session", "D", "add", P4)
 poll()
 check("resubscribing after rm doesn't replay the gap", unread("D"), [])
+
+# Another session leaving doesn't reset a PR someone still watches.
+pw("--session", "F", "add", P4)
+poll()
+pw("--session", "D", "rm", P4)
+r["comments"]["nodes"].append(comment("still-watched"))
+serve({P4: r})
+poll()
+check("the remaining subscriber still sees new events", unread("F"), ["issue_comment"])
+pw("--session", "F", "inbox")
+
+# The last subscriber leaving while a poll waits on GitHub: the poll doesn't
+# record the PR, so a later subscription still starts from a baseline.
+(W / "gh-hold").write_text("")
+before = len(calls())
+inflight = subprocess.Popen([sys.executable, PW, "poll"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+for _ in range(200):
+    if len(calls()) > before:
+        break
+    time.sleep(0.05)
+pw("--session", "F", "rm", P4)
+(W / "gh-hold").unlink()
+inflight.communicate(timeout=30)
+r["comments"]["nodes"].append(comment("gap3"))
+serve({P4: r})
+poll()
+pw("--session", "D", "add", P4)
+poll()
+check("unsubscribing during a poll doesn't replay the gap later", unread("D"), [])
 pw("--session", "D", "rm", P4)
 
 # More PRs on one host than one query carries: split across queries, each PR asked once.

@@ -353,7 +353,9 @@ def cmd_rm(opts) -> int:
 
 
 def unsubscribe(conn: sqlite3.Connection, session: str, url: str) -> None:
-    conn.execute("DELETE FROM subscriptions WHERE session_id = ? AND pr_url = ?", (session, url))
+    gone = conn.execute("DELETE FROM subscriptions WHERE session_id = ? AND pr_url = ?", (session, url)).rowcount
+    if not gone:
+        return
     # A PR nobody watches isn't polled, so the next subscriber's first poll
     # must be a baseline again rather than replay everything since.
     conn.execute(
@@ -423,8 +425,12 @@ def cmd_ingest(opts) -> int:
     return 0
 
 
-def ingest(conn: sqlite3.Connection, lines) -> int:
-    """Record observations, one JSON object per line (bytes); one call is one poll."""
+def ingest(conn: sqlite3.Connection, lines, subscribed_only: bool = False) -> int:
+    """Record observations, one JSON object per line (bytes); one call is one poll.
+
+    With subscribed_only, a PR whose last subscriber left since it was
+    observed is skipped, so its next subscription still starts from a baseline.
+    """
     introduced = set()
     added = 0
     for lineno, raw in enumerate(lines, 1):
@@ -437,6 +443,10 @@ def ingest(conn: sqlite3.Connection, lines) -> int:
             continue
         now = time.time()
         with transaction(conn):
+            if subscribed_only and conn.execute(
+                "SELECT 1 FROM subscriptions WHERE pr_url = ?", (url,)
+            ).fetchone() is None:
+                continue
             # Decided inside the transaction: a PR another ingest run
             # introduced meanwhile is not this run's baseline.
             if conn.execute("SELECT 1 FROM prs WHERE pr_url = ?", (url,)).fetchone() is None:
@@ -654,7 +664,7 @@ def cmd_poll(opts) -> int:
             print(json.dumps(o))
         return 1 if failures else 0
     try:
-        added = ingest(conn, [json.dumps(o).encode() for o in observations])
+        added = ingest(conn, [json.dumps(o).encode() for o in observations], subscribed_only=True)
     finally:
         marked = mark_windows(conn)
     print(f"{len(observations)} PRs polled, {added} new events, {marked} windows marked")

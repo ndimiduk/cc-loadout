@@ -242,7 +242,8 @@ Events are edge-detected and level-delivered:
 - An event is recorded once per natural key (`key`, unique within its PR), so a
   source can report the same review or check result on every poll.
 - Events in the first `ingest` run that reports a PR, or recorded before a
-  session subscribed, are history and are never shown.
+  session subscribed, are history and are never shown. When a PR's last
+  subscriber unsubscribes, the next run that reports it counts as its first.
 - `inbox` shows only events that are still current. An event about a head the PR
   has moved past is superseded. A `slot` names one thing whose successive results
   replace each other, such as one check (`ci:build`) or one reviewer's verdict
