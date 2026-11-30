@@ -258,6 +258,36 @@ check("two hosts polled, the new one as baseline", poll().stdout.strip(), "2 PRs
 hosts = sorted(json.loads(l)[json.loads(l).index("--hostname") + 1] for l in (W / "gh-calls").read_text().splitlines())
 check("one query per host", hosts, ["ghe.example.com", "github.com"])
 
+# Closed, reopened and closed again: each close is its own event.
+P4 = "https://github.com/d/r/pull/1"  # sorts before P2 on github.com
+pw("--session", "D", "add", P4)
+serve([pr(), pr()])
+poll()
+c = pr()
+c["state"], c["closedAt"] = "CLOSED", "2026-11-30T14:00:00Z"
+serve([c, pr()])
+poll()
+check("close reported", unread("D"), ["closed"])
+serve([pr(), pr()])
+poll()
+c["closedAt"] = "2026-11-30T15:00:00Z"
+serve([c, pr()])
+poll()
+check("reopen and close again is a new event", unread("D"), ["closed", "closed"])
+pw("--session", "D", "inbox")
+check("reading the close unsubscribes", pw("--session", "D", "list").stdout.strip(), "")
+
+# More PRs on one host than one query carries: split across queries.
+many = [f"https://github.com/m/r/pull/{n}" for n in range(1, 22)]
+pw("--session", "E", "add", *many)
+(W / "gh-calls").unlink()
+serve([pr() for _ in range(len(many) + 1)])
+out = poll()
+calls = [json.loads(l) for l in (W / "gh-calls").read_text().splitlines()]
+github = [c for c in calls if c[c.index("--hostname") + 1] == "github.com"]
+check("22 github.com PRs take two queries", len(github), 2)
+check("every PR polled", out.stdout.strip(), "23 PRs polled, 0 new events, 0 windows marked")
+
 print(f"fails={fails}")
 if fails:
     print(f"state kept in {W}")
