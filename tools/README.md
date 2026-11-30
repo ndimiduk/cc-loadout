@@ -97,6 +97,9 @@ character in place of the `:` between index and name, so it costs no width.
 | `○` | working |
 | `:` | idle, or seen |
 
+The glyphs carry the meaning without colour: filled means go look, hollow means
+nothing to do. pr-watch's `◆`/`◇` follow the same rule.
+
 Visiting a window clears `?` and `●`. A turn that finishes in the window you are
 looking at leaves no mark. Plain `sh` rather than Python because it runs on every
 tool call (~28ms, almost all tmux round-trip).
@@ -122,9 +125,20 @@ Add hook groups to `~/.claude/settings.json`, alongside any existing ones:
 Then in `~/.tmux.conf`:
 
 ```tmux
-setw -g window-status-format '#I#{?#{==:#{@cc},wait},#[fg=red bold]?#[default],#{?#{==:#{@cc},done},#[fg=yellow bold]●#[default],#{?#{==:#{@cc},run},#[fg=colour244]○#[default],:}}}#W#{?window_flags,#{window_flags}, }'
-setw -g window-status-current-format '#I#{?#{==:#{@cc},wait},?,#{?#{==:#{@cc},done},●,#{?#{==:#{@cc},run},○,:}}}#W#{?window_flags,#{window_flags}, }'
+set -g @cc-glyph '#{?#{==:#{@cc},wait},?,#{?#{==:#{@cc},done},●,#{?#{==:#{@cc},run},○,}}}'
+setw -g window-status-format '#I#{?#{E:@cc-glyph},#{E:@cc-glyph},:}#W#{?window_flags,#{window_flags}, }'
+setw -g window-status-current-format '#I#{?#{E:@cc-glyph},#{E:@cc-glyph},:}#W#{?window_flags,#{window_flags}, }'
 set-hook -g session-window-changed 'if -F "#{||:#{==:#{@cc},wait},#{==:#{@cc},done}}" "set -wu @cc"'
+```
+
+tmux's own session tree (`prefix s`) uses a format of its own, so it shows no
+glyphs until it is given one. This is tmux's default tree format with the
+glyphs added: before each window's name, after it for pr-watch, and on each
+session line those of its windows that need you.
+
+```tmux
+set -g @tree-format '#{?pane_format,#{?pane_marked,#[reverse],}#{pane_current_command}#{?pane_active,*,}#{?pane_marked,M,}#{?#{&&:#{pane_title},#{!=:#{pane_title},#{host_short}}},: "#{pane_title}",},#{?window_format,#{?#{E:@cc-glyph},#{E:@cc-glyph} ,}#{?window_marked_flag,#[reverse],}#{window_name}#{window_flags}#{?#{@pr_watch}, #{E:@pr-glyph},}#{?#{&&:#{==:#{window_panes},1},#{&&:#{pane_title},#{!=:#{pane_title},#{host_short}}}},: "#{pane_title}",},#{session_windows} windows#{W:#{?#{||:#{==:#{@cc},wait},#{==:#{@cc},done}}, #{E:@cc-glyph},}#{?#{@pr_watch}, #{E:@pr-glyph},}}#{?session_grouped, (group #{session_group}: #{session_group_list}),}#{?session_attached, (attached),}}}'
+bind s choose-tree -Zs -F '#{E:@tree-format}'
 ```
 
 ## claude-tmux-restore
@@ -200,8 +214,11 @@ session subscribes with `pr-watch add <pr-url>`; an event source records what it
 observes with `pr-watch ingest`; each tmux window shows the unread count of the
 sessions running in it in the `@pr_watch` window option, prefixed with `!` when
 one of the events asks for attention (`changes_requested`, `review_comment`,
-`issue_comment`, `ci_failure`, `conflict`). You read them by running
-`pr-watch inbox` in the session, which takes its events off the count.
+`issue_comment`, `ci_failure`, `conflict`). The window list shows it as `◆N`
+when something is waiting for you and `◇N` when it is news only (approval, CI
+success, merge), the same filled-or-hollow rule as claude-tmux-state's `●`/`○`.
+You read them by running `pr-watch inbox` in the session, which takes its
+events off the count.
 
 Nothing starts a Claude turn. On a public repository anyone can comment, so PR
 text is untrusted input to a session that can push, post and read your files.
@@ -285,11 +302,13 @@ No real event source is wired up yet; events come only from `ingest`.
 
 ### Install
 
-No hook is needed. Show the marker in `~/.tmux.conf`, after any other window formats:
+No hook is needed. Show the marker in `~/.tmux.conf`, after any other window
+formats (the claude-tmux-state tree format above shows it too):
 
 ```tmux
-setw -ga window-status-format '#{?#{@pr_watch}, #[fg=magenta]PR#{@pr_watch}#[default],}'
-setw -ga window-status-current-format '#{?#{@pr_watch}, PR#{@pr_watch},}'
+set -g @pr-glyph '#{?#{@pr_watch},#{?#{m:!*,#{@pr_watch}},◆#{s/^!//:@pr_watch},◇#{@pr_watch}},}'
+setw -ga window-status-format '#{?#{@pr_watch}, #{E:@pr-glyph},}'
+setw -ga window-status-current-format '#{?#{@pr_watch}, #{E:@pr-glyph},}'
 ```
 
 ## Requirements
