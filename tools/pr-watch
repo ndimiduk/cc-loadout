@@ -83,7 +83,7 @@ fragment PR on PullRequest {
   commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) { nodes {
     __typename
     ... on CheckRun { databaseId name status conclusion completedAt detailsUrl
-                      checkSuite { workflowRun { workflow { name } } } }
+                      checkSuite { workflowRun { event workflow { name } } } }
     ... on StatusContext { context state createdAt updatedAt targetUrl description }
   } } } } } }
 }
@@ -348,8 +348,17 @@ def cmd_rm(opts) -> int:
     conn = connect()
     with transaction(conn):
         for url in pr_args(opts.pr):
-            conn.execute("DELETE FROM subscriptions WHERE session_id = ? AND pr_url = ?", (session, url))
+            unsubscribe(conn, session, url)
     return 0
+
+
+def unsubscribe(conn: sqlite3.Connection, session: str, url: str) -> None:
+    conn.execute("DELETE FROM subscriptions WHERE session_id = ? AND pr_url = ?", (session, url))
+    # A PR nobody watches isn't polled, so the next subscriber's first poll
+    # must be a baseline again rather than replay everything since.
+    conn.execute(
+        "DELETE FROM prs WHERE pr_url = ? AND NOT EXISTS (SELECT 1 FROM subscriptions WHERE pr_url = ?)", (url, url)
+    )
 
 
 def cmd_list(opts) -> int:
@@ -524,8 +533,13 @@ def observe(conn: sqlite3.Connection, url: str, pr: dict, viewer: str | None) ->
         if ctx.get("__typename") == "CheckRun":
             if ctx.get("status") != "COMPLETED":
                 continue
-            workflow = (((ctx.get("checkSuite") or {}).get("workflowRun") or {}).get("workflow") or {}).get("name")
+            run = (ctx.get("checkSuite") or {}).get("workflowRun") or {}
+            workflow = (run.get("workflow") or {}).get("name")
             name = f"{workflow} / {ctx['name']}" if workflow else ctx["name"]
+            # A workflow triggered by both push and pull_request runs each job
+            # twice on the head, with results that can differ.
+            if run.get("event"):
+                name = f"{name} ({run['event']})"
             result = ctx.get("conclusion")
             key = f"check:{ctx.get('databaseId')}:{result}:{ctx.get('completedAt')}"
             data = {"check": name, "conclusion": result, "url": ctx.get("detailsUrl")}
@@ -576,13 +590,22 @@ def gh_graphql(host: str, query: str, variables: dict) -> dict:
         raise RuntimeError(out.stderr.strip() or f"gh exit {out.returncode}")
     if not isinstance(result, dict):
         raise RuntimeError("gh returned no GraphQL result")
+    if not result.get("data"):
+        # Bad credentials, rate limits and query errors: nothing to read per PR.
+        messages = [e.get("message") for e in result.get("errors") or [] if isinstance(e, dict) and e.get("message")]
+        raise RuntimeError(result.get("message") or "; ".join(messages) or out.stderr.strip() or f"gh exit {out.returncode}")
     return result
 
 
 def poll(conn: sqlite3.Connection) -> tuple[list[dict], int]:
     """Observe every subscribed PR, one query per host and chunk. Returns observations and failures."""
     by_host: dict[str, list[tuple[str, str, str, int]]] = {}
-    for (url,) in conn.execute("SELECT DISTINCT pr_url FROM subscriptions ORDER BY pr_url"):
+    # A merged PR has nothing more to report; a closed one can reopen.
+    for (url,) in conn.execute(
+        """SELECT DISTINCT s.pr_url FROM subscriptions s WHERE NOT EXISTS (
+               SELECT 1 FROM events e WHERE e.pr_url = s.pr_url AND e.kind = 'merged')
+           ORDER BY s.pr_url"""
+    ):
         host, owner, repo, number = PR_URL.fullmatch(url).groups()
         by_host.setdefault(host, []).append((url, owner, repo, int(number)))
     observations, failures = [], 0
@@ -653,7 +676,7 @@ def cmd_inbox(opts) -> int:
                 [(session, r["seq"], now) for r in rows],
             )
             for url in {r["pr_url"] for r in live if r["kind"] in TERMINAL_KINDS}:
-                conn.execute("DELETE FROM subscriptions WHERE session_id = ? AND pr_url = ?", (session, url))
+                unsubscribe(conn, session, url)
     print(text)
     if not opts.peek:
         mark_windows(conn)

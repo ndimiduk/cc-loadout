@@ -17,17 +17,33 @@ from pathlib import Path
 
 PW = os.environ.get("PW") or str(Path(__file__).resolve().parent.parent / "pr-watch")
 W = Path(tempfile.mkdtemp(prefix="agent-prw-poll."))
+# The fake answers each PR a query asks for, from the owner/repo/number
+# variables, using the states in gh-prs.json; gh-raw.json replaces the
+# whole response, as gh prints GitHub's error body for a failed request.
 FAKE_GH = """#!/usr/bin/env python3
 import json, os, sys
 w = os.environ["FAKE_DIR"]
+args = sys.argv[1:]
 with open(os.path.join(w, "gh-calls"), "a") as f:
-    f.write(json.dumps(sys.argv[1:]) + "\\n")
-host = sys.argv[sys.argv.index("--hostname") + 1]
+    f.write(json.dumps(args) + "\\n")
 if os.path.exists(os.path.join(w, "gh-fail")):
     sys.stderr.write("gh: network down\\n"); sys.exit(1)
-out = json.load(open(os.path.join(w, "gh-" + host + ".json")))
+if os.path.exists(os.path.join(w, "gh-raw.json")):
+    print(open(os.path.join(w, "gh-raw.json")).read()); sys.exit(1)
+host = args[args.index("--hostname") + 1]
+fixture = json.load(open(os.path.join(w, "gh-prs.json")))
+var = dict(a.split("=", 1) for a in args if "=" in a and not a.startswith("query="))
+data, errors, i = {"viewer": {"login": fixture["viewer"]}}, [], 0
+while f"o{i}" in var:
+    url = f"https://{host}/{var[f'o{i}']}/{var[f'r{i}']}/pull/{var[f'n{i}']}"
+    state = fixture["prs"].get(url)
+    data[f"p{i}"] = {"pullRequest": state} if state else None
+    if not state:
+        errors.append({"path": [f"p{i}"], "message": "Could not resolve to a PullRequest"})
+    i += 1
+out = {"data": data, **({"errors": errors} if errors else {})}
 print(json.dumps(out))
-sys.exit(1 if out.get("errors") else 0)
+sys.exit(1 if errors else 0)
 """
 env = dict(os.environ, PR_WATCH_DB=str(W / "inbox.db"), PR_WATCH_TMUX_SOCKETS=str(W / "no-server"),
            TMUX_TMPDIR=str(W), FAKE_DIR=str(W), PATH=f"{W / 'bin'}:{os.environ['PATH']}")
@@ -68,25 +84,29 @@ def review(id, state, who="bob", body=""):
             "url": f"https://x/{id}", "authorAssociation": "MEMBER", "author": {"login": who}, "commit": {"oid": "h1"}}
 
 
-def check_run(id, name, conclusion, status="COMPLETED", at="2026-11-30T10:00:00Z", workflow="ci"):
+def check_run(id, name, conclusion, status="COMPLETED", at="2026-11-30T10:00:00Z", workflow="ci",
+              event="pull_request"):
     return {"__typename": "CheckRun", "databaseId": id, "name": name, "status": status, "conclusion": conclusion,
             "completedAt": at, "detailsUrl": f"https://x/run/{id}",
-            "checkSuite": {"workflowRun": {"workflow": {"name": workflow}}}}
+            "checkSuite": {"workflowRun": {"event": event, "workflow": {"name": workflow}}}}
 
 
 def ctx(p):
     return p["commits"]["nodes"][0]["commit"]["statusCheckRollup"]
 
 
-def serve(prs, host="github.com", errors=None, viewer="me"):
-    """prs: PR states in sorted-URL order for this host, None for a PR GitHub can't find."""
-    data = {"viewer": {"login": viewer}}
-    for i, p in enumerate(prs):
-        data[f"p{i}"] = None if p is None else {"pullRequest": p}
-    out = {"data": data}
-    if errors:
-        out["errors"] = errors
-    (W / f"gh-{host}.json").write_text(json.dumps(out))
+STATE: dict = {}
+
+
+def serve(prs: dict):
+    """Set PR states by URL (None: GitHub can't find it) and write the fixture."""
+    STATE.update(prs)
+    (W / "gh-prs.json").write_text(json.dumps({"viewer": "me", "prs": STATE}))
+
+
+def calls():
+    lines = (W / "gh-calls").read_text().splitlines() if (W / "gh-calls").exists() else []
+    return [json.loads(l) for l in lines]
 
 
 def unread(session="A"):
@@ -107,26 +127,30 @@ a = pr(mergeable="CONFLICTING")
 a["comments"]["nodes"].append(comment("c0"))
 a["reviews"]["nodes"].append(review("r0", "CHANGES_REQUESTED", body="no"))
 ctx(a)["contexts"]["nodes"].append(check_run(1, "build", "FAILURE"))
-serve([a])
+serve({P1: a})
 out = poll()
 check("first poll succeeds", (out.returncode, out.stdout.strip()), (0, "1 PRs polled, 4 new events, 0 windows marked"))
 check("first poll is baseline", unread(), [])
 check("repeat poll records nothing", poll().stdout.strip(), "1 PRs polled, 0 new events, 0 windows marked")
 
 # The query carries the repository as variables, not as query text.
-call = json.loads((W / "gh-calls").read_text().splitlines()[0])
+call = calls()[0]
 query = next(a for a in call if a.startswith("query="))
 check("owner and repo passed as variables", ("o0=o" in call, "r0=r" in call, "n0=1" in call), (True, True, True))
 check("query refers to the variables", "repository(owner: $o0, name: $r0)" in query, True)
 check("hostname passed to gh", call[call.index("--hostname") + 1], "github.com")
 
-# Comments: others' wake, the viewer's own don't, an edit replaces the earlier version.
+# Comments: others' mark, the viewer's own don't, an edit replaces the earlier version.
 a["comments"]["nodes"] += [comment("c1"), comment("c2", who="me")]
-serve([a])
+a["reviews"]["nodes"].append(review("r-me", "CHANGES_REQUESTED", who="me", body="note to self"))
+a["reviewThreads"]["nodes"].append(
+    {"isResolved": False, "isOutdated": False, "path": "g.py", "comments": {"nodes": [comment("t-me", who="me")]}})
+serve({P1: a})
 poll()
-check("new comment by someone else", unread(), ["issue_comment"])
+check("new comment by someone else; the viewer's comment, review and inline comment skipped",
+      unread(), ["issue_comment"])
 a["comments"]["nodes"][1]["lastEditedAt"] = "2026-11-30T11:00:00Z"
-serve([a])
+serve({P1: a})
 out = poll()
 check("edit is a new event", out.stdout.strip(), "1 PRs polled, 1 new events, 0 windows marked")
 check("edit replaces the earlier version", unread(), ["issue_comment"])
@@ -139,7 +163,7 @@ a["reviewThreads"]["nodes"] += [
     {"isResolved": True, "isOutdated": False, "path": "f.py", "comments": {"nodes": [comment("t2")]}},
     {"isResolved": False, "isOutdated": True, "path": "f.py", "comments": {"nodes": [comment("t3")]}},
 ]
-serve([a])
+serve({P1: a})
 poll()
 check("commented review body and live inline comment only", sorted(unread()), ["issue_comment", "review_comment"])
 inbox = pw("--session", "A", "inbox", "--peek").stdout
@@ -147,32 +171,43 @@ check("inline comment carries path", '"path": "f.py"' in inbox, True)
 pw("--session", "A", "inbox")
 
 # A reviewer's later verdict replaces their change request.
-a["reviews"]["nodes"].append(review("r3", "APPROVED"))
-serve([a])
+a["reviews"]["nodes"].append(review("r5", "CHANGES_REQUESTED", who="dave"))
+serve({P1: a})
+poll()
+check("change request marks", unread(), ["changes_requested"])
+a["reviews"]["nodes"].append(review("r6", "APPROVED", who="dave"))
+serve({P1: a})
 poll()
 check("approval replaces change request", unread(), ["approved"])
 a["reviews"]["nodes"].append(review("r4", "CHANGES_REQUESTED", who="carol"))
-serve([a])
+serve({P1: a})
 poll()
 a["reviews"]["nodes"][-1]["state"] = "DISMISSED"
-serve([a])
+serve({P1: a})
 poll()
 check("dismissal replaces change request", unread(), ["approved", "review_dismissed"])
 pw("--session", "A", "inbox")
 
-# CI: a failure wakes; a pass reports only when it replaces a recorded failure.
+# CI: a failure marks; a pass reports only when it replaces a recorded failure.
 ctx(a)["contexts"]["nodes"] = [check_run(1, "build", "FAILURE"), check_run(2, "lint", "SUCCESS"),
-                               check_run(3, "test", "FAILURE"), check_run(4, "slow", None, status="IN_PROGRESS")]
-serve([a])
+                               check_run(3, "test", "FAILURE"), check_run(4, "slow", None, status="IN_PROGRESS"),
+                               check_run(8, "e2e", "TIMED_OUT")]
+serve({P1: a})
 poll()
-check("new check failure only", unread(), ["ci_failure"])
+check("new failures, including a timeout", unread(), ["ci_failure", "ci_failure"])
+pw("--session", "A", "inbox")
 ctx(a)["contexts"]["nodes"][0] = check_run(5, "build", "SUCCESS")
 ctx(a)["contexts"]["nodes"][2] = check_run(3, "test", "SUCCESS", at="2026-11-30T12:00:00Z")
-serve([a])
+serve({P1: a})
 poll()
 check("re-run passes replace failures, untouched lint posts nothing", unread(), ["ci_success", "ci_success"])
+pw("--session", "A", "inbox")
+ctx(a)["contexts"]["nodes"][0] = check_run(7, "build", "SUCCESS")
+serve({P1: a})
+check("a pass after a pass is not news", poll().stdout.strip(), "1 PRs polled, 0 new events, 0 windows marked")
+ctx(a)["contexts"]["nodes"][4] = check_run(9, "e2e", "SUCCESS")
 ctx(a)["state"] = "SUCCESS"
-serve([a])
+serve({P1: a})
 poll()
 inbox = pw("--session", "A", "inbox").stdout
 check("whole rollup passing posts once", inbox.count("all checks"), 1)
@@ -181,44 +216,52 @@ ctx(a)["contexts"]["nodes"].append({"__typename": "StatusContext", "context": "B
                                     "createdAt": "t", "updatedAt": "t2", "targetUrl": "https://x/b",
                                     "description": "build broke"})
 ctx(a)["state"] = "FAILURE"
-serve([a])
+serve({P1: a})
 poll()
 check("commit status failure", unread(), ["ci_failure"])
+pw("--session", "A", "inbox")
+# One workflow run on push and one on pull_request, same job name.
+ctx(a)["contexts"]["nodes"] += [check_run(20, "unit", "FAILURE", event="pull_request"),
+                                check_run(21, "unit", "SUCCESS", event="push")]
+serve({P1: a})
+poll()
+poll()
+check("same-named runs from two events stay apart", unread(), ["ci_failure"])
 
 # Merge state: report transitions, not every base move.
 pw("--session", "A", "inbox")
 a["mergeable"], a["baseRefOid"] = "MERGEABLE", "b2"
-serve([a])
+serve({P1: a})
 poll()
 check("conflict resolved without a push", unread(), ["mergeable"])
 a["mergeable"], a["baseRefOid"] = "CONFLICTING", "b3"
-serve([a])
+serve({P1: a})
 poll()
 check("conflict recurs on the same head", unread(), ["conflict"])
 a["baseRefOid"] = "b4"
-serve([a])
+serve({P1: a})
 check("conflict persisting while base moves is not news", poll().stdout.strip(),
       "1 PRs polled, 0 new events, 0 windows marked")
 a["mergeable"] = "UNKNOWN"
-serve([a])
+serve({P1: a})
 poll()
 check("unknown mergeability changes nothing", unread(), ["conflict"])
 
 # A push supersedes head events (CI, conflict) but not comments.
 a["comments"]["nodes"].append(comment("c3"))
-serve([a])
+serve({P1: a})
 poll()
 b = copy.deepcopy(a)
 b["headRefOid"], b["mergeable"] = "h2", "MERGEABLE"
 ctx(b)["contexts"]["nodes"], ctx(b)["state"] = [], "PENDING"
-serve([b])
+serve({P1: b})
 poll()
 check("push drops head events, keeps the comment", unread(), ["issue_comment"])
 pw("--session", "A", "inbox")
 
 # A missing PR is reported; the others are still recorded.
 pw("--session", "A", "add", P2)
-serve([b, None], errors=[{"path": ["p1"], "message": "Could not resolve to a PullRequest"}])
+serve({P2: None})
 out = poll()
 check("missing PR fails the run", out.returncode, 1)
 check("missing PR named on stderr", "pull/2: Could not resolve" in out.stderr, True)
@@ -230,62 +273,97 @@ out = poll()
 check("gh failure exits 1", out.returncode, 1)
 check("gh failure reported", "network down" in out.stderr and "Traceback" not in out.stderr, True)
 (W / "gh-fail").unlink()
+(W / "gh-raw.json").write_text(json.dumps({"message": "Bad credentials", "status": "401"}))
+out = poll()
+check("GitHub's own error is reported, not 'no such pull request'",
+      ("poll github.com: Bad credentials" in out.stderr, "no such pull request" in out.stderr), (True, False))
+(W / "gh-raw.json").unlink()
 
 # --print writes ingest lines and records nothing.
-serve([b, pr()])
+serve({P2: pr()})
+b["comments"]["nodes"].append(comment("c4"))
+serve({P1: b})
 out = pw("poll", "--print")
 lines = [json.loads(l) for l in out.stdout.splitlines()]
 check("--print emits one line per PR", [l["pr"] for l in lines], [P1, P2])
-check("--print leaves PR 2 unrecorded", poll().stdout.strip(), "2 PRs polled, 0 new events, 0 windows marked")
+check("--print records nothing", unread(), [])
+check("so the next poll records the comment", poll().stdout.strip(), "2 PRs polled, 1 new events, 0 windows marked")
 pw("--session", "A", "inbox")
 
-# Merged: terminal, and reading it unsubscribes.
+# Merged: terminal, reading it unsubscribes, and a merged PR is no longer polled.
 m = copy.deepcopy(b)
 m["state"], m["mergedAt"] = "MERGED", "2026-11-30T13:00:00Z"
-serve([m, pr()])
+serve({P1: m})
 poll()
 check("merge reported", unread(), ["merged"])
+pw("--session", "Z", "add", P1)
+check("a merged PR isn't polled again", poll().stdout.strip(), "1 PRs polled, 0 new events, 0 windows marked")
 pw("--session", "A", "inbox")
 check("reading the merge unsubscribes", pw("--session", "A", "list").stdout.strip(), P2)
+pw("--session", "Z", "rm", P1)
 
 # PRs on another host go to that host, in their own query.
 P3 = "https://ghe.example.com/x/y/pull/7"
 pw("--session", "A", "add", P3)
 (W / "gh-calls").unlink()
-serve([pr()])
-serve([pr()], host="ghe.example.com")
-check("two hosts polled, the new one as baseline", poll().stdout.strip(), "2 PRs polled, 0 new events, 0 windows marked")
-hosts = sorted(json.loads(l)[json.loads(l).index("--hostname") + 1] for l in (W / "gh-calls").read_text().splitlines())
+g = pr()
+g["comments"]["nodes"].append(comment("g1"))
+serve({P3: g})
+check("two hosts polled", poll().stdout.strip(), "2 PRs polled, 1 new events, 0 windows marked")
+check("the new host's PR starts as baseline", unread(), [])
+hosts = sorted(c[c.index("--hostname") + 1] for c in calls())
 check("one query per host", hosts, ["ghe.example.com", "github.com"])
 
 # Closed, reopened and closed again: each close is its own event.
-P4 = "https://github.com/d/r/pull/1"  # sorts before P2 on github.com
+P4 = "https://github.com/d/r/pull/1"
 pw("--session", "D", "add", P4)
-serve([pr(), pr()])
+serve({P4: pr()})
 poll()
 c = pr()
 c["state"], c["closedAt"] = "CLOSED", "2026-11-30T14:00:00Z"
-serve([c, pr()])
+serve({P4: c})
 poll()
 check("close reported", unread("D"), ["closed"])
-serve([pr(), pr()])
+serve({P4: pr()})
 poll()
 c["closedAt"] = "2026-11-30T15:00:00Z"
-serve([c, pr()])
+serve({P4: c})
 poll()
 check("reopen and close again is a new event", unread("D"), ["closed", "closed"])
 pw("--session", "D", "inbox")
 check("reading the close unsubscribes", pw("--session", "D", "list").stdout.strip(), "")
 
-# More PRs on one host than one query carries: split across queries.
+# Subscribing again after nobody watched: the gap is history, later events aren't.
+r = pr()
+r["comments"]["nodes"].append(comment("gap1"))
+serve({P4: r})
+pw("--session", "D", "add", P4)
+poll()
+check("resubscribing after a close doesn't replay the gap", unread("D"), [])
+r["comments"]["nodes"].append(comment("after1"))
+serve({P4: r})
+poll()
+check("and later events still show", unread("D"), ["issue_comment"])
+pw("--session", "D", "rm", P4)
+r["comments"]["nodes"].append(comment("gap2"))
+serve({P4: r})
+poll()
+pw("--session", "D", "add", P4)
+poll()
+check("resubscribing after rm doesn't replay the gap", unread("D"), [])
+pw("--session", "D", "rm", P4)
+
+# More PRs on one host than one query carries: split across queries, each PR asked once.
 many = [f"https://github.com/m/r/pull/{n}" for n in range(1, 22)]
 pw("--session", "E", "add", *many)
 (W / "gh-calls").unlink()
-serve([pr() for _ in range(len(many) + 1)])
+serve({u: pr() for u in many})
 out = poll()
-calls = [json.loads(l) for l in (W / "gh-calls").read_text().splitlines()]
-github = [c for c in calls if c[c.index("--hostname") + 1] == "github.com"]
+asked = [a.split("=", 1)[1] for c in calls() if c[c.index("--hostname") + 1] == "github.com"
+         for a in c if a.startswith("n")]
+github = [c for c in calls() if c[c.index("--hostname") + 1] == "github.com"]
 check("22 github.com PRs take two queries", len(github), 2)
+check("each PR asked for once", sorted(asked, key=int), sorted(["2"] + [str(n) for n in range(1, 22)], key=int))
 check("every PR polled", out.stdout.strip(), "23 PRs polled, 0 new events, 0 windows marked")
 
 print(f"fails={fails}")

@@ -302,9 +302,12 @@ optional; an empty string for either is rejected.
 ### Polling GitHub
 
 `pr-watch poll` asks GitHub about every subscribed PR with your `gh` login
-(`gh api graphql`, one query per host for up to 20 PRs, so a poll a minute is far
-inside the rate limit), records what changed as one `ingest` run, and updates the
-markers. It exits 1 if any PR couldn't be read, after recording the others.
+(`gh api graphql`, one query per host for up to 20 PRs), records what changed as
+one `ingest` run, and updates the markers. A query for 20 PRs costs 11 points of
+GitHub's 5,000 an hour, so polling once a minute stays within the limit up to
+about 150 subscribed PRs, less whatever else uses your `gh` login. A merged PR
+is no longer polled. A PR nobody subscribes to isn't polled either, so the next
+subscription to it starts from a fresh baseline. It exits 1 if any PR couldn't be read, after recording the others.
 `--print` writes the observations as `ingest` lines instead of recording them.
 Nothing runs it on a schedule yet. It reports:
 
@@ -316,7 +319,10 @@ Nothing runs it on a schedule yet. It reports:
   Each comment is keyed on its last edit in a slot of its own, so an edited
   comment shows once, as edited; some CI bots report by editing one comment.
 - `ci_failure` for each failed check run or commit status (Blazar reports
-  through statuses), in its `ci:<check>` slot on the head. A passing check is
+  through statuses), in its `ci:<check>` slot on the head. A check run's name
+includes its workflow and the event that started it (`ci / build
+(pull_request)`), since a workflow run on both push and pull request runs each
+job twice on one head. A passing check is
   reported, as `ci_success`, only when it replaces a recorded failure, and the
   head's checks all passing as one `ci_success`, so a PR with many checks doesn't
   post an event per passing check.
