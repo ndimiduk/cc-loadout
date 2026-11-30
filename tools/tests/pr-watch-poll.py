@@ -375,9 +375,13 @@ for _ in range(200):
     if len(calls()) > before:
         break
     time.sleep(0.05)
+else:
+    check("in-flight poll reached gh", False, True)
 pw("--session", "F", "rm", P4)
 (W / "gh-hold").unlink()
-inflight.communicate(timeout=30)
+out, _ = inflight.communicate(timeout=30)
+check("in-flight poll succeeds", (inflight.returncode, out.decode().strip()),
+      (0, "3 PRs polled, 0 new events, 0 windows marked"))
 r["comments"]["nodes"].append(comment("gap3"))
 serve({P4: r})
 poll()
@@ -385,6 +389,23 @@ pw("--session", "D", "add", P4)
 poll()
 check("unsubscribing during a poll doesn't replay the gap later", unread("D"), [])
 pw("--session", "D", "rm", P4)
+
+# A source that reports PRs nobody subscribes to: `ingest` still records them,
+# and an rm by a session that never watched the PR doesn't reset it.
+P5 = "https://github.com/x/r/pull/1"
+
+
+def ingest_line(key):
+    line = json.dumps({"pr": P5, "head": "h1", "events": [{"kind": "issue_comment", "key": key}]})
+    return subprocess.run([sys.executable, PW, "ingest"], input=line, env=env, capture_output=True, text=True)
+
+
+ingest_line("i1")
+pw("--session", "C", "rm", P5)
+pw("--session", "B", "add", P5)
+ingest_line("i2")
+check("ingest records unsubscribed PRs; a stray rm keeps them", unread("B"), ["issue_comment"])
+pw("--session", "B", "rm", P5)
 
 # More PRs on one host than one query carries: split across queries, each PR asked once.
 many = [f"https://github.com/m/r/pull/{n}" for n in range(1, 22)]
