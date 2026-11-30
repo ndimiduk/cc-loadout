@@ -210,8 +210,8 @@ The `[10]` index keeps these from replacing other hooks on the same events.
 
 Tells Claude Code sessions about events on the pull requests they watch
 (reviews, comments, CI results, conflicts, merges) without an LLM polling. A
-session subscribes with `pr-watch add <pr-url>`; an event source records what it
-observes with `pr-watch ingest`; each tmux window shows the unread count of the
+session subscribes with `pr-watch add <pr-url>`; `pr-watch poll` asks GitHub what
+changed (any other event source can report through `pr-watch ingest`); each tmux window shows the unread count of the
 sessions running in it in the `@pr_watch` window option, prefixed with `!` when
 one of the events asks for attention (`changes_requested`, `review_comment`,
 `issue_comment`, `ci_failure`, `conflict`). The window list shows it as `◆N`
@@ -234,7 +234,7 @@ it does not rule it out, and what a session reads with `gh` is not fenced.
 The inbox is one SQLite database,
 `~/.local/state/cc-loadout/pr-watch/inbox.db` (`$XDG_STATE_HOME` and
 `$PR_WATCH_DB` override it), in WAL mode with every write in a transaction, so
-the source, hooks and CLI can write concurrently. Many sessions can watch one PR,
+the poller and CLI can write concurrently. Many sessions can watch one PR,
 and one session many PRs.
 
 Events are edge-detected and level-delivered:
@@ -275,6 +275,7 @@ outside tmux get no marker; their events wait in the inbox.
 pr-watch add https://github.com/o/r/pull/1   # this session ($CLAUDE_CODE_SESSION_ID)
 pr-watch list [--all]
 pr-watch inbox [--peek]
+pr-watch poll [--print]                      # every subscribed PR, all sessions
 pr-watch rm https://github.com/o/r/pull/1
 ```
 
@@ -298,7 +299,45 @@ head, the one recorded last wins, and within one line that is the later entry
 in `events`, so list a slot's results oldest first. `slot` and `head` are
 optional; an empty string for either is rejected.
 
-No real event source is wired up yet; events come only from `ingest`.
+### Polling GitHub
+
+`pr-watch poll` asks GitHub about every subscribed PR with your `gh` login
+(`gh api graphql`, one query per host for up to 20 PRs, so a poll a minute is far
+inside the rate limit), records what changed as one `ingest` run, and updates the
+markers. It exits 1 if any PR couldn't be read, after recording the others.
+`--print` writes the observations as `ingest` lines instead of recording them.
+Nothing runs it on a schedule yet. It reports:
+
+- `changes_requested`, `approved` and `review_dismissed`: a review's verdict, in
+  its reviewer's slot (`review:<login>`) with no head. A push doesn't expire a
+  change request; the reviewer's later verdict, or a dismissal, does.
+- `issue_comment` and `review_comment`, with no head, so a push doesn't expire an
+  unread comment. Inline comments in resolved or outdated threads are skipped.
+  Each comment is keyed on its last edit in a slot of its own, so an edited
+  comment shows once, as edited; some CI bots report by editing one comment.
+- `ci_failure` for each failed check run or commit status (Blazar reports
+  through statuses), in its `ci:<check>` slot on the head. A passing check is
+  reported, as `ci_success`, only when it replaces a recorded failure, and the
+  head's checks all passing as one `ci_success`, so a PR with many checks doesn't
+  post an event per passing check.
+- `conflict` when the PR becomes unmergeable, and `mergeable` when that clears
+  without a push (a push clears it anyway). A conflict that lasts while the base
+  branch moves isn't reported again.
+- `merged` and `closed`.
+
+Comments and reviews by the account `gh` is logged in as are skipped, and so is
+what sessions post as you. Author association is recorded for display only: it
+decides nothing, since an account can be compromised. Each poll reads the most
+recent 50 reviews, comments and review threads (20 comments each) and the
+head's first 100 checks.
+
+### Tests
+
+`tools/tests/pr-watch-poll.py` runs `poll` against a fake `gh` serving fixture
+PRs; `tools/tests/pr-watch-locate.sh` runs the window markers and the inbox
+envelope against throwaway tmux servers and a fake `claude agents`. Each keeps
+its inbox, sockets and fakes in a temporary directory, and exits non-zero on a
+failed assertion.
 
 ### Install
 
@@ -315,5 +354,5 @@ setw -ga window-status-current-format '#{?#{@pr_watch}, #{E:@pr-glyph},}'
 
 - Python 3.10+ (claude-tmux-state: POSIX `sh` and tmux; claude-tmux-restore and pr-watch also run on 3.9)
 - claude-tmux-restore: tmux 3.x and a Claude Code with `claude agents --json`
-- pr-watch: tmux 3.x and a Claude Code with `claude agents --json`, for the window marker
+- pr-watch: tmux 3.x and a Claude Code with `claude agents --json`, for the window marker; `gh`, logged in to each PR's host, for `poll`
 - No third-party dependencies

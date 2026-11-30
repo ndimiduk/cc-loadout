@@ -67,6 +67,27 @@ TMUX_TIMEOUT = 2
 AGENTS_TIMEOUT = 10
 BODY_LIMIT = 4000
 CLIP_DEPTH = 32
+GH_TIMEOUT = 60
+POLL_CHUNK = 20
+CI_FAILED = {"FAILURE", "ERROR", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"}
+# What one poll reads of a PR. Lists are the most recent N; older items were
+# seen by earlier polls or are history. Outdated and resolved threads are skipped.
+PR_FRAGMENT = """
+fragment PR on PullRequest {
+  state mergedAt closedAt headRefOid baseRefOid mergeable
+  reviews(last: 50) { nodes { id state body submittedAt lastEditedAt url authorAssociation
+                              author { login } commit { oid } } }
+  comments(last: 50) { nodes { id body createdAt lastEditedAt url authorAssociation author { login } } }
+  reviewThreads(last: 50) { nodes { isResolved isOutdated path
+    comments(last: 20) { nodes { id body createdAt lastEditedAt url line authorAssociation author { login } } } } }
+  commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) { nodes {
+    __typename
+    ... on CheckRun { databaseId name status conclusion completedAt detailsUrl
+                      checkSuite { workflowRun { workflow { name } } } }
+    ... on StatusContext { context state createdAt updatedAt targetUrl description }
+  } } } } } }
+}
+"""
 PR_URL = re.compile(r"https?://([^/\s]+)/([^/\s]+)/([^/\s]+)/pull/(\d+)(?:[/?#]\S*)?")
 
 # Undelivered events on a session's subscribed PRs that are still current. An
@@ -382,46 +403,239 @@ def cmd_ingest(opts) -> int:
     Events in the run that first records a PR are its baseline.
     """
     conn = connect()
-    introduced = set()
-    added = 0
     try:
         # Bytes, decoded per line, so one bad line can't end the run whatever
         # the locale's stdin decoding.
-        for lineno, raw in enumerate(sys.stdin.buffer, 1):
-            if not raw.strip():
-                continue
-            try:
-                url, head, events = parse_observation(raw.decode("utf-8"))
-            except (ValueError, RecursionError) as e:
-                print(f"line {lineno}: skipped, {e}", file=sys.stderr)
-                continue
-            now = time.time()
-            with transaction(conn):
-                # Decided inside the transaction: a PR another ingest run
-                # introduced meanwhile is not this run's baseline.
-                if conn.execute("SELECT 1 FROM prs WHERE pr_url = ?", (url,)).fetchone() is None:
-                    introduced.add(url)
-                conn.execute(
-                    """INSERT INTO prs (pr_url, head, observed_at) VALUES (?, ?, ?)
-                       ON CONFLICT (pr_url) DO UPDATE SET
-                         head = COALESCE(excluded.head, head), observed_at = excluded.observed_at""",
-                    (url, head, now),
-                )
-                for e in events:
-                    cur = conn.execute(
-                        """INSERT INTO events
-                           (pr_url, kind, natural_key, slot, head, data, baseline, observed_at)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                           ON CONFLICT (pr_url, natural_key) DO NOTHING""",
-                        (url, e["kind"], e["key"], e.get("slot"), e.get("head"),
-                         json.dumps(clip(e.get("data", {}))), int(url in introduced), now),
-                    )
-                    added += cur.rowcount
+        added = ingest(conn, sys.stdin.buffer)
     finally:
         # Whatever was recorded before a failure is still shown.
         marked = mark_windows(conn)
     print(f"{added} new events, {marked} windows marked")
     return 0
+
+
+def ingest(conn: sqlite3.Connection, lines) -> int:
+    """Record observations, one JSON object per line (bytes); one call is one poll."""
+    introduced = set()
+    added = 0
+    for lineno, raw in enumerate(lines, 1):
+        if not raw.strip():
+            continue
+        try:
+            url, head, events = parse_observation(raw.decode("utf-8"))
+        except (ValueError, RecursionError) as e:
+            print(f"line {lineno}: skipped, {e}", file=sys.stderr)
+            continue
+        now = time.time()
+        with transaction(conn):
+            # Decided inside the transaction: a PR another ingest run
+            # introduced meanwhile is not this run's baseline.
+            if conn.execute("SELECT 1 FROM prs WHERE pr_url = ?", (url,)).fetchone() is None:
+                introduced.add(url)
+            conn.execute(
+                """INSERT INTO prs (pr_url, head, observed_at) VALUES (?, ?, ?)
+                   ON CONFLICT (pr_url) DO UPDATE SET
+                     head = COALESCE(excluded.head, head), observed_at = excluded.observed_at""",
+                (url, head, now),
+            )
+            for e in events:
+                cur = conn.execute(
+                    """INSERT INTO events
+                       (pr_url, kind, natural_key, slot, head, data, baseline, observed_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT (pr_url, natural_key) DO NOTHING""",
+                    (url, e["kind"], e["key"], e.get("slot"), e.get("head"),
+                     json.dumps(clip(e.get("data", {}))), int(url in introduced), now),
+                )
+                added += cur.rowcount
+    return added
+
+
+def last_in_slot(conn: sqlite3.Connection, url: str, slot: str, head: str) -> sqlite3.Row | None:
+    return conn.execute(
+        """SELECT seq, kind FROM events WHERE pr_url = ? AND slot = ? AND (head IS NULL OR head = ?)
+           ORDER BY seq DESC LIMIT 1""",
+        (url, slot, head),
+    ).fetchone()
+
+
+def author(node: dict) -> str:
+    return (node.get("author") or {}).get("login") or "ghost"
+
+
+def said(node: dict) -> dict:
+    """Who wrote a comment or review, and what; the body last so clipping keeps the rest."""
+    return {"author": author(node), "association": node.get("authorAssociation"),
+            "url": node.get("url"), "body": node.get("body") or ""}
+
+
+def observe(conn: sqlite3.Connection, url: str, pr: dict, viewer: str | None) -> dict:
+    """Turn one PR's current GitHub state into an ingest observation.
+
+    Comments, reviews and check results each have an id and a time, so they
+    are reported on every poll and recorded once. CI successes and merge
+    state are reported only when they change what the inbox last recorded
+    (from the inbox itself), so a PR with many checks doesn't post one event
+    per passing check, and a conflict that persists while the base moves
+    isn't reported again.
+    """
+    head = pr["headRefOid"]
+    events = []
+
+    def add(kind, key, slot=None, on_head=False, **data):
+        e = {"kind": kind, "key": key, "data": data}
+        if slot:
+            e["slot"] = slot
+        if on_head:
+            e["head"] = head
+        events.append(e)
+
+    # The user's own comments and reviews, including what sessions post as the user, aren't news.
+    for r in pr["reviews"]["nodes"]:
+        if author(r) == viewer:
+            continue
+        verdict = {"CHANGES_REQUESTED": "changes_requested", "APPROVED": "approved",
+                   "DISMISSED": "review_dismissed"}.get(r["state"])
+        commit = (r.get("commit") or {}).get("oid")
+        if verdict:
+            # No head: a push doesn't answer a change request. The reviewer's
+            # later verdict, or a dismissal, replaces it.
+            add(verdict, f"review:{r['id']}:{r['state']}", slot=f"review:{author(r)}",
+                state=r["state"], commit=commit, **said(r))
+        elif r["state"] == "COMMENTED" and (r.get("body") or "").strip():
+            add("issue_comment", f"review-body:{r['id']}:{r.get('lastEditedAt') or r.get('submittedAt')}",
+                slot=f"comment:{r['id']}", commit=commit, **said(r))
+    for c in pr["comments"]["nodes"]:
+        if author(c) != viewer:
+            # Keyed on the last edit: some CI bots report by editing one comment.
+            add("issue_comment", f"comment:{c['id']}:{c.get('lastEditedAt') or c['createdAt']}",
+                slot=f"comment:{c['id']}", **said(c))
+    for t in pr["reviewThreads"]["nodes"]:
+        if t.get("isResolved") or t.get("isOutdated"):
+            continue
+        for c in t["comments"]["nodes"]:
+            if author(c) != viewer:
+                add("review_comment", f"review-comment:{c['id']}:{c.get('lastEditedAt') or c['createdAt']}",
+                    slot=f"comment:{c['id']}", path=t.get("path"), line=c.get("line"), **said(c))
+
+    commits = pr["commits"]["nodes"]
+    rollup = (commits[0]["commit"].get("statusCheckRollup") if commits else None) or {}
+    for ctx in (rollup.get("contexts") or {}).get("nodes") or []:
+        if ctx.get("__typename") == "CheckRun":
+            if ctx.get("status") != "COMPLETED":
+                continue
+            workflow = (((ctx.get("checkSuite") or {}).get("workflowRun") or {}).get("workflow") or {}).get("name")
+            name = f"{workflow} / {ctx['name']}" if workflow else ctx["name"]
+            result = ctx.get("conclusion")
+            key = f"check:{ctx.get('databaseId')}:{result}:{ctx.get('completedAt')}"
+            data = {"check": name, "conclusion": result, "url": ctx.get("detailsUrl")}
+        elif ctx.get("__typename") == "StatusContext":
+            name, result = ctx["context"], ctx.get("state")
+            key = f"status:{name}:{result}:{ctx.get('updatedAt') or ctx.get('createdAt')}"
+            data = {"check": name, "state": result, "description": ctx.get("description"),
+                    "url": ctx.get("targetUrl")}
+        else:
+            continue
+        slot = f"ci:{name}"
+        if result in CI_FAILED:
+            add("ci_failure", key, slot=slot, on_head=True, **data)
+        elif result == "SUCCESS":
+            last = last_in_slot(conn, url, slot, head)
+            if last is not None and last["kind"] == "ci_failure":
+                add("ci_success", key, slot=slot, on_head=True, **data)
+    if rollup.get("state") == "SUCCESS":
+        add("ci_success", f"ci:{head}:passed", slot="ci", on_head=True, check="all checks")
+
+    if pr["state"] == "OPEN":
+        # Keyed on the slot's previous event so a conflict can recur on one head.
+        last = last_in_slot(conn, url, "merge", head)
+        in_conflict = last is not None and last["kind"] == "conflict"
+        if pr.get("mergeable") == "CONFLICTING" and not in_conflict:
+            add("conflict", f"conflict:{head}:{last['seq'] if last else 0}", slot="merge", on_head=True,
+                base=pr.get("baseRefOid"))
+        elif pr.get("mergeable") == "MERGEABLE" and in_conflict:
+            add("mergeable", f"mergeable:{head}:{last['seq']}", slot="merge", on_head=True,
+                base=pr.get("baseRefOid"))
+    elif pr["state"] == "MERGED":
+        add("merged", f"merged:{pr.get('mergedAt')}")
+    elif pr["state"] == "CLOSED":
+        add("closed", f"closed:{pr.get('closedAt')}")
+    return {"pr": url, "head": head, "events": events}
+
+
+def gh_graphql(host: str, query: str, variables: dict) -> dict:
+    """Run a query with the user's `gh` login; GitHub's errors come back in the result."""
+    args = [shutil.which("gh") or "gh", "api", "graphql", "--hostname", host, "-f", f"query={query}"]
+    for name, value in variables.items():
+        args += ["-F" if isinstance(value, int) else "-f", f"{name}={value}"]
+    out = subprocess.run(args, capture_output=True, text=True, timeout=GH_TIMEOUT)
+    # gh exits non-zero when any part of the query failed, but still prints the rest.
+    try:
+        result = json.loads(out.stdout)
+    except ValueError:
+        raise RuntimeError(out.stderr.strip() or f"gh exit {out.returncode}")
+    if not isinstance(result, dict):
+        raise RuntimeError("gh returned no GraphQL result")
+    return result
+
+
+def poll(conn: sqlite3.Connection) -> tuple[list[dict], int]:
+    """Observe every subscribed PR, one query per host and chunk. Returns observations and failures."""
+    by_host: dict[str, list[tuple[str, str, str, int]]] = {}
+    for (url,) in conn.execute("SELECT DISTINCT pr_url FROM subscriptions ORDER BY pr_url"):
+        host, owner, repo, number = PR_URL.fullmatch(url).groups()
+        by_host.setdefault(host, []).append((url, owner, repo, int(number)))
+    observations, failures = [], 0
+    for host, prs in by_host.items():
+        for start in range(0, len(prs), POLL_CHUNK):
+            chunk = prs[start:start + POLL_CHUNK]
+            # Repository and PR come in as variables, never spliced into the query text.
+            variables, decls, fields = {}, [], []
+            for i, (_, owner, repo, number) in enumerate(chunk):
+                variables.update({f"o{i}": owner, f"r{i}": repo, f"n{i}": number})
+                decls.append(f"$o{i}: String!, $r{i}: String!, $n{i}: Int!")
+                fields.append(f"p{i}: repository(owner: $o{i}, name: $r{i}) {{ pullRequest(number: $n{i}) {{ ...PR }} }}")
+            query = f"query({', '.join(decls)}) {{ viewer {{ login }} {' '.join(fields)} }} {PR_FRAGMENT}"
+            try:
+                result = gh_graphql(host, query, variables)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+                print(f"pr-watch: poll {host}: {e}", file=sys.stderr)
+                log(f"poll {host}: {e}")
+                failures += len(chunk)
+                continue
+            data = result.get("data") or {}
+            viewer = (data.get("viewer") or {}).get("login")
+            errors = {
+                str((err.get("path") or [""])[0]): err.get("message")
+                for err in result.get("errors") or [] if isinstance(err, dict)
+            }
+            for i, (url, *_) in enumerate(chunk):
+                pr = (data.get(f"p{i}") or {}).get("pullRequest")
+                try:
+                    if not pr:
+                        raise LookupError(errors.get(f"p{i}") or "no such pull request")
+                    observations.append(observe(conn, url, pr, viewer))
+                except (LookupError, TypeError, AttributeError) as e:
+                    print(f"pr-watch: poll {url}: {e}", file=sys.stderr)
+                    log(f"poll {url}: {e!r}")
+                    failures += 1
+    return observations, failures
+
+
+def cmd_poll(opts) -> int:
+    """Ask GitHub about every subscribed PR, record what changed, and mark windows."""
+    conn = connect()
+    observations, failures = poll(conn)
+    if opts.print:
+        for o in observations:
+            print(json.dumps(o))
+        return 1 if failures else 0
+    try:
+        added = ingest(conn, [json.dumps(o).encode() for o in observations])
+    finally:
+        marked = mark_windows(conn)
+    print(f"{len(observations)} PRs polled, {added} new events, {marked} windows marked")
+    return 1 if failures else 0
 
 
 def cmd_inbox(opts) -> int:
@@ -515,6 +729,8 @@ def main() -> int:
     lst = sub.add_parser("list", help="show this session's subscriptions")
     lst.add_argument("--all", action="store_true", help="every session's subscriptions")
     sub.add_parser("ingest", help="record source observations from stdin (JSON lines) and mark windows")
+    poll = sub.add_parser("poll", help="ask GitHub about every subscribed PR, record what changed, mark windows")
+    poll.add_argument("--print", action="store_true", help="print the observations as ingest lines instead")
     inbox = sub.add_parser("inbox", help="show new events and mark them read")
     inbox.add_argument("--peek", action="store_true", help="don't mark them read")
     opts = parser.parse_args()
@@ -523,6 +739,7 @@ def main() -> int:
         "rm": cmd_rm,
         "list": cmd_list,
         "ingest": cmd_ingest,
+        "poll": cmd_poll,
         "inbox": cmd_inbox,
     }[opts.command](opts)
 
