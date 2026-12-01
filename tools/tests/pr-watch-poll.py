@@ -164,16 +164,21 @@ pw("--session", "A", "inbox")
 a["reviews"]["nodes"] += [review("r1", "COMMENTED", body="looks odd"), review("r2", "COMMENTED", body="  ")]
 a["reviewThreads"]["nodes"] += [
     {"isResolved": False, "isOutdated": False, "path": "f.py", "comments": {"nodes": [comment("t1")]}},
-    {"isResolved": True, "isOutdated": False, "path": "f.py", "comments": {"nodes": [comment("t2")]}},
-    {"isResolved": False, "isOutdated": True, "path": "f.py", "comments": {"nodes": [comment("t3")]}},
+    {"isResolved": True, "isOutdated": False, "path": "f.py",
+     "comments": {"nodes": [comment("t2"), comment("t2-me", who="me")]}},
+    {"isResolved": False, "isOutdated": True, "path": "f.py",
+     "comments": {"nodes": [comment("t3"), comment("t3-me", who="me")]}},
 ]
 serve({P1: a})
 poll()
 check("commented review body and inline comments in every thread", sorted(unread()),
       ["issue_comment", "review_comment", "review_comment", "review_comment"])
 inbox = pw("--session", "A", "inbox", "--peek").stdout
-check("inline comment carries path and thread state", ('"path": "f.py"' in inbox, '"resolved": true' in inbox,
-      '"outdated": true' in inbox), (True, True, True))
+inline = {d["url"]: (d["path"], d["resolved"], d["outdated"])
+          for d in (json.loads(l) for l in inbox.splitlines() if l.startswith("  {")) if "resolved" in d}
+check("inline comments carry path and their own thread's state; the viewer's skipped in every thread", inline,
+      {"https://x/t1": ("f.py", False, False), "https://x/t2": ("f.py", True, False),
+       "https://x/t3": ("f.py", False, True)})
 pw("--session", "A", "inbox")
 
 # A reviewer's later verdict replaces their change request.
