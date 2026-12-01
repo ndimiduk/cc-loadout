@@ -169,9 +169,11 @@ a["reviewThreads"]["nodes"] += [
 ]
 serve({P1: a})
 poll()
-check("commented review body and live inline comment only", sorted(unread()), ["issue_comment", "review_comment"])
+check("commented review body and inline comments in every thread", sorted(unread()),
+      ["issue_comment", "review_comment", "review_comment", "review_comment"])
 inbox = pw("--session", "A", "inbox", "--peek").stdout
-check("inline comment carries path", '"path": "f.py"' in inbox, True)
+check("inline comment carries path and thread state", ('"path": "f.py"' in inbox, '"resolved": true' in inbox,
+      '"outdated": true' in inbox), (True, True, True))
 pw("--session", "A", "inbox")
 
 # A reviewer's later verdict replaces their change request.

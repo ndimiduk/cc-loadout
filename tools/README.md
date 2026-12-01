@@ -316,7 +316,8 @@ Nothing runs it on a schedule yet. It reports:
   its reviewer's slot (`review:<login>`) with no head. A push doesn't expire a
   change request; the reviewer's later verdict, or a dismissal, does.
 - `issue_comment` and `review_comment`, with no head, so a push doesn't expire an
-  unread comment. Inline comments in resolved or outdated threads are skipped.
+  unread comment. Inline comments count in resolved and outdated threads too,
+  marked as such.
   Each comment is keyed on its last edit in a slot of its own, so an edited
   comment shows once, as edited; some CI bots report by editing one comment.
 - `ci_failure` for each failed check run or commit status (Blazar reports
