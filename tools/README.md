@@ -243,7 +243,8 @@ Events are edge-detected and level-delivered:
   source can report the same review or check result on every poll.
 - Events in the first `ingest` run that reports a PR, or recorded before a
   session subscribed, are history and are never shown. When a PR's last
-  subscriber unsubscribes, the next run that reports it counts as its first.
+  subscriber unsubscribes, its stored events are deleted and the next run that
+  reports it counts as its first.
 - `inbox` shows only events that are still current. An event about a head the PR
   has moved past is superseded. A `slot` names one thing whose successive results
   replace each other, such as one check (`ci:build`) or one reviewer's verdict
@@ -310,7 +311,7 @@ about 150 subscribed PRs, less whatever else uses your `gh` login. A merged PR
 is no longer polled. A PR nobody subscribes to isn't polled either, so the next
 subscription to it starts from a fresh baseline. It exits 1 if any PR couldn't be read, after recording the others.
 `--print` writes the observations as `ingest` lines instead of recording them.
-Nothing runs it on a schedule yet. It reports:
+`pr-watch service install` runs it every minute (see Install). It reports:
 
 - `changes_requested`, `approved` and `review_dismissed`: a review's verdict, in
   its reviewer's slot (`review:<login>`) with no head. A push doesn't expire a
@@ -357,6 +358,23 @@ set -g @pr-glyph '#{?#{@pr_watch},#{?#{m:!*,#{@pr_watch}},◆#{s/^!//:@pr_watch}
 setw -ga window-status-format '#{?#{@pr_watch}, #{E:@pr-glyph},}'
 setw -ga window-status-current-format '#{?#{@pr_watch}, #{E:@pr-glyph},}'
 ```
+
+On macOS, run the poller every minute as a launchd agent, from a shell where
+`gh`, `claude` and `tmux` are on `PATH`:
+
+```
+pr-watch service install     # ~/Library/LaunchAgents/cc-loadout.pr-watch.plist
+pr-watch service print       # the plist, without installing it
+pr-watch service uninstall
+```
+
+launchd starts jobs with a bare environment, so `install` writes in the
+interpreter, this script's path, the directories holding `gh`, `claude` and
+`tmux`, and `TMUX_TMPDIR` (and `XDG_STATE_HOME`, `PR_WATCH_DB` and
+`PR_WATCH_TMUX_SOCKETS` when set) as they are in the installing shell. Run it
+again after any of those move. Errors go to `poll-errors.log` beside the inbox.
+Elsewhere, run `pr-watch poll` every minute from a systemd timer or cron with
+the same environment.
 
 ## Requirements
 

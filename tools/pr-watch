@@ -15,6 +15,7 @@ import contextlib
 import datetime
 import json
 import os
+import plistlib
 import re
 import secrets
 import shutil
@@ -61,6 +62,8 @@ CREATE TABLE deliveries (
 """
 
 MARKER = "@pr_watch"
+SERVICE_LABEL = "cc-loadout.pr-watch"
+POLL_INTERVAL = 60
 ATTENTION_KINDS = {"changes_requested", "review_comment", "issue_comment", "ci_failure", "conflict"}
 TERMINAL_KINDS = {"merged", "closed"}
 TMUX_TIMEOUT = 2
@@ -356,11 +359,14 @@ def unsubscribe(conn: sqlite3.Connection, session: str, url: str) -> None:
     gone = conn.execute("DELETE FROM subscriptions WHERE session_id = ? AND pr_url = ?", (session, url)).rowcount
     if not gone:
         return
+    if conn.execute("SELECT 1 FROM subscriptions WHERE pr_url = ?", (url,)).fetchone():
+        return
     # A PR nobody watches isn't polled, so the next subscriber's first poll
-    # must be a baseline again rather than replay everything since.
-    conn.execute(
-        "DELETE FROM prs WHERE pr_url = ? AND NOT EXISTS (SELECT 1 FROM subscriptions WHERE pr_url = ?)", (url, url)
-    )
+    # must be a baseline again rather than replay everything since, and what
+    # was recorded about it has no reader left.
+    conn.execute("DELETE FROM prs WHERE pr_url = ?", (url,))
+    conn.execute("DELETE FROM deliveries WHERE seq IN (SELECT seq FROM events WHERE pr_url = ?)", (url,))
+    conn.execute("DELETE FROM events WHERE pr_url = ?", (url,))
 
 
 def cmd_list(opts) -> int:
@@ -753,6 +759,62 @@ def envelope(live: list[sqlite3.Row]) -> str:
     return "\n".join(out)
 
 
+def service_plist() -> dict:
+    """A launchd agent running `poll` every POLL_INTERVAL seconds, with what it needs fixed at install time.
+
+    launchd starts jobs with a bare environment, so the PATH that reaches gh,
+    claude and tmux, and the tmux socket directory, are taken from the
+    installing shell.
+    """
+    dirs = []
+    for tool in ("gh", "claude", "tmux"):
+        found = shutil.which(tool)
+        if not found:
+            raise SystemExit(f"{tool} not found on PATH; pr-watch poll needs it")
+        if os.path.dirname(found) not in dirs:
+            dirs.append(os.path.dirname(found))
+    env = {"PATH": ":".join(dirs + ["/usr/bin", "/bin", "/usr/sbin", "/sbin"])}
+    for name in ("TMUX_TMPDIR", "XDG_STATE_HOME", "PR_WATCH_DB", "PR_WATCH_TMUX_SOCKETS"):
+        if os.environ.get(name):
+            env[name] = os.environ[name]
+    return {
+        "Label": SERVICE_LABEL,
+        "ProgramArguments": [sys.executable, str(Path(__file__).resolve()), "poll"],
+        "EnvironmentVariables": env,
+        "StartInterval": POLL_INTERVAL,
+        "RunAtLoad": True,
+        "ProcessType": "Background",
+        "StandardOutPath": "/dev/null",
+        "StandardErrorPath": str(db_path().parent / "poll-errors.log"),
+    }
+
+
+def cmd_service(opts) -> int:
+    """Print, install or remove the launchd agent that runs `poll`."""
+    if opts.action == "print":
+        sys.stdout.write(plistlib.dumps(service_plist()).decode())
+        return 0
+    if sys.platform != "darwin":
+        raise SystemExit("pr-watch service installs a launchd agent, so macOS only; run `pr-watch poll` another way")
+    path = Path.home() / "Library/LaunchAgents" / f"{SERVICE_LABEL}.plist"
+    domain = f"gui/{os.getuid()}"
+    # Not loaded is fine: install replaces whatever is there.
+    subprocess.run(["launchctl", "bootout", f"{domain}/{SERVICE_LABEL}"], capture_output=True)
+    if opts.action == "uninstall":
+        path.unlink(missing_ok=True)
+        print(f"removed {path}")
+        return 0
+    plist = service_plist()
+    Path(plist["StandardErrorPath"]).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(plistlib.dumps(plist))
+    result = subprocess.run(["launchctl", "bootstrap", domain, str(path)], capture_output=True, text=True)
+    if result.returncode != 0:
+        raise SystemExit(f"launchctl bootstrap {path}: {result.stderr.strip() or result.returncode}")
+    print(f"installed {path}; polls every {POLL_INTERVAL}s, errors in {plist['StandardErrorPath']}")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--session", help="Claude session id (default: $CLAUDE_CODE_SESSION_ID)")
@@ -765,6 +827,8 @@ def main() -> int:
     sub.add_parser("ingest", help="record source observations from stdin (JSON lines) and mark windows")
     poll = sub.add_parser("poll", help="ask GitHub about every subscribed PR, record what changed, mark windows")
     poll.add_argument("--print", action="store_true", help="print the observations as ingest lines instead")
+    service = sub.add_parser("service", help="print, install or remove the launchd agent that runs poll (macOS)")
+    service.add_argument("action", choices=("print", "install", "uninstall"))
     inbox = sub.add_parser("inbox", help="show new events and mark them read")
     inbox.add_argument("--peek", action="store_true", help="don't mark them read")
     opts = parser.parse_args()
@@ -775,6 +839,7 @@ def main() -> int:
         "ingest": cmd_ingest,
         "poll": cmd_poll,
         "inbox": cmd_inbox,
+        "service": cmd_service,
     }[opts.command](opts)
 
 

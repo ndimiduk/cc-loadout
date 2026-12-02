@@ -9,7 +9,9 @@ server) and fake `gh` and `claude` commands first on PATH.
 import copy
 import json
 import os
+import plistlib
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -51,7 +53,7 @@ sys.exit(1 if errors else 0)
 env = dict(os.environ, PR_WATCH_DB=str(W / "inbox.db"), PR_WATCH_TMUX_SOCKETS=str(W / "no-server"),
            TMUX_TMPDIR=str(W), FAKE_DIR=str(W), PATH=f"{W / 'bin'}:{os.environ['PATH']}")
 (W / "bin").mkdir()
-for name, body in (("gh", FAKE_GH), ("claude", "#!/bin/sh\necho '[]'\n")):
+for name, body in (("gh", FAKE_GH), ("claude", "#!/bin/sh\necho '[]'\n"), ("tmux", "#!/bin/sh\nexit 1\n")):
     (W / "bin" / name).write_text(body)
     (W / "bin" / name).chmod(0o755)
 fails = 0
@@ -343,6 +345,15 @@ poll()
 check("reopen and close again is a new event", unread("D"), ["closed", "closed"])
 pw("--session", "D", "inbox")
 check("reading the close unsubscribes", pw("--session", "D", "list").stdout.strip(), "")
+db = sqlite3.connect(str(W / "inbox.db"))
+check("the last unsubscribe prunes the PR's events and deliveries",
+      [db.execute(q, (P4,)).fetchone()[0] for q in (
+          "SELECT COUNT(*) FROM events WHERE pr_url = ?",
+          "SELECT COUNT(*) FROM deliveries d JOIN events e USING (seq) WHERE e.pr_url = ?",
+          "SELECT COUNT(*) FROM prs WHERE pr_url = ?")], [0, 0, 0])
+check("a PR someone still watches keeps its events",
+      db.execute("SELECT COUNT(*) FROM events WHERE pr_url = ?", (P3,)).fetchone()[0] > 0, True)
+db.close()
 
 # Subscribing again after nobody watched: the gap is history, later events aren't.
 r = pr()
@@ -426,6 +437,24 @@ github = [c for c in calls() if c[c.index("--hostname") + 1] == "github.com"]
 check("22 github.com PRs take two queries", len(github), 2)
 check("each PR asked for once", sorted(asked, key=int), sorted(["2"] + [str(n) for n in range(1, 22)], key=int))
 check("every PR polled", out.stdout.strip(), "23 PRs polled, 0 new events, 0 windows marked")
+
+# The launchd agent: fixed paths and environment, since launchd starts jobs bare.
+out = pw("service", "print")
+plist = plistlib.loads(out.stdout.encode())
+check("service runs poll with this interpreter and script",
+      plist["ProgramArguments"], [sys.executable, str(Path(PW).resolve()), "poll"])
+check("service polls every minute and at load", (plist["StartInterval"], plist["RunAtLoad"]), (60, True))
+check("service PATH reaches gh, claude and tmux first", plist["EnvironmentVariables"]["PATH"].split(":")[0], str(W / "bin"))
+check("service keeps the tmux socket dir and inbox location",
+      (plist["EnvironmentVariables"].get("TMUX_TMPDIR"), plist["EnvironmentVariables"].get("PR_WATCH_DB")),
+      (str(W), str(W / "inbox.db")))
+check("service errors go beside the inbox", plist["StandardErrorPath"], str(W / "poll-errors.log"))
+(W / "bin2").mkdir()
+for name in ("claude", "tmux"):
+    shutil.copy(W / "bin" / name, W / "bin2" / name)
+out = subprocess.run([sys.executable, PW, "service", "print"], env=dict(env, PATH=f"{W / 'bin2'}:/usr/bin:/bin"),
+                     capture_output=True, text=True)
+check("service refuses without gh", (out.returncode != 0, "gh not found" in out.stderr), (True, True))
 
 print(f"fails={fails}")
 if fails:
