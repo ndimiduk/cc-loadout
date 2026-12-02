@@ -370,8 +370,10 @@ pr-watch service uninstall
 
 launchd starts jobs with a bare environment, so `install` writes in the
 interpreter, this script's path, the directories holding `gh`, `claude` and
-`tmux`, and `TMUX_TMPDIR` (and `XDG_STATE_HOME`, `PR_WATCH_DB` and
-`PR_WATCH_TMUX_SOCKETS` when set) as they are in the installing shell. Run it
+`tmux`, and whichever of `TMUX_TMPDIR`, `XDG_STATE_HOME`, `PR_WATCH_DB` and
+`PR_WATCH_TMUX_SOCKETS` are set, as they are in the installing shell. Install
+from the checkout the job should keep running from, with `TMUX_TMPDIR` set if
+your tmux sockets aren't in `/tmp`; `service print` shows what will be written. Run it
 again after any of those move. Errors go to `poll-errors.log` beside the inbox.
 Elsewhere, run `pr-watch poll` every minute from a systemd timer or cron with
 the same environment.

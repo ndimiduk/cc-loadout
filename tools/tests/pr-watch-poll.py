@@ -456,6 +456,44 @@ out = subprocess.run([sys.executable, PW, "service", "print"], env=dict(env, PAT
                      capture_output=True, text=True)
 check("service refuses without gh", (out.returncode != 0, "gh not found" in out.stderr), (True, True))
 
+# install and uninstall against a fake launchctl, with HOME in scratch: never the real launchd.
+FAKE_LAUNCHCTL = """#!/bin/sh
+echo "$*" >> "$FAKE_DIR/launchctl-calls"
+if [ "$1" = bootstrap ] && [ -f "$FAKE_DIR/launchctl-fail" ]; then echo "Bootstrap failed: 5" >&2; exit 5; fi
+[ "$1" = bootout ] && exit 3
+exit 0
+"""
+(W / "bin" / "launchctl").write_text(FAKE_LAUNCHCTL)
+(W / "bin" / "launchctl").chmod(0o755)
+home = W / "home"
+senv = dict(env, HOME=str(home))
+assert shutil.which("launchctl", path=senv["PATH"]) == str(W / "bin" / "launchctl")
+agent = home / "Library/LaunchAgents/cc-loadout.pr-watch.plist"
+uid = os.getuid()
+
+
+def service(action):
+    (W / "launchctl-calls").unlink(missing_ok=True)
+    out = subprocess.run([sys.executable, PW, "service", action], env=senv, capture_output=True, text=True)
+    lines = (W / "launchctl-calls").read_text().splitlines() if (W / "launchctl-calls").exists() else []
+    return out, lines
+
+
+if sys.platform == "darwin":
+    out, lines = service("install")
+    check("install replaces any loaded copy, then loads the agent", (out.returncode, lines),
+          (0, [f"bootout gui/{uid}/cc-loadout.pr-watch", f"bootstrap gui/{uid} {agent}"]))
+    check("install writes the printed plist", plistlib.loads(agent.read_bytes()), plist)
+    (W / "launchctl-fail").write_text("")
+    out, lines = service("install")
+    check("a failed bootstrap is reported", (out.returncode, "Bootstrap failed: 5" in out.stderr), (1, True))
+    (W / "launchctl-fail").unlink()
+    out, lines = service("uninstall")
+    check("uninstall unloads and removes the agent", (out.returncode, lines, agent.exists()),
+          (0, [f"bootout gui/{uid}/cc-loadout.pr-watch"], False))
+    out, lines = service("uninstall")
+    check("uninstall when not installed is fine", out.returncode, 0)
+
 print(f"fails={fails}")
 if fails:
     print(f"state kept in {W}")
