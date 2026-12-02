@@ -798,15 +798,17 @@ def cmd_service(opts) -> int:
         raise SystemExit("pr-watch service installs a launchd agent, so macOS only; run `pr-watch poll` another way")
     path = Path.home() / "Library/LaunchAgents" / f"{SERVICE_LABEL}.plist"
     domain = f"gui/{os.getuid()}"
+    if opts.action == "install":
+        # Before the bootout, so an install that can't proceed leaves the running agent loaded.
+        plist = service_plist()
+        Path(plist["StandardErrorPath"]).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path.parent.mkdir(parents=True, exist_ok=True)
     # Not loaded is fine: install replaces whatever is there.
     subprocess.run(["launchctl", "bootout", f"{domain}/{SERVICE_LABEL}"], capture_output=True)
     if opts.action == "uninstall":
         path.unlink(missing_ok=True)
         print(f"removed {path}")
         return 0
-    plist = service_plist()
-    Path(plist["StandardErrorPath"]).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(plistlib.dumps(plist))
     result = subprocess.run(["launchctl", "bootstrap", domain, str(path)], capture_output=True, text=True)
     if result.returncode != 0:

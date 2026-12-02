@@ -349,8 +349,9 @@ db = sqlite3.connect(str(W / "inbox.db"))
 check("the last unsubscribe prunes the PR's events and deliveries",
       [db.execute(q, (P4,)).fetchone()[0] for q in (
           "SELECT COUNT(*) FROM events WHERE pr_url = ?",
-          "SELECT COUNT(*) FROM deliveries d JOIN events e USING (seq) WHERE e.pr_url = ?",
-          "SELECT COUNT(*) FROM prs WHERE pr_url = ?")], [0, 0, 0])
+          "SELECT COUNT(*) FROM prs WHERE pr_url = ?")]
+      + [db.execute("SELECT COUNT(*) FROM deliveries WHERE seq NOT IN (SELECT seq FROM events)").fetchone()[0]],
+      [0, 0, 0])
 check("a PR someone still watches keeps its events",
       db.execute("SELECT COUNT(*) FROM events WHERE pr_url = ?", (P3,)).fetchone()[0] > 0, True)
 db.close()
@@ -444,11 +445,18 @@ plist = plistlib.loads(out.stdout.encode())
 check("service runs poll with this interpreter and script",
       plist["ProgramArguments"], [sys.executable, str(Path(PW).resolve()), "poll"])
 check("service polls every minute and at load", (plist["StartInterval"], plist["RunAtLoad"]), (60, True))
-check("service PATH reaches gh, claude and tmux first", plist["EnvironmentVariables"]["PATH"].split(":")[0], str(W / "bin"))
+check("service PATH reaches gh, claude and tmux first, then the system dirs", plist["EnvironmentVariables"]["PATH"],
+      f"{W / 'bin'}:/usr/bin:/bin:/usr/sbin:/sbin")
 check("service keeps the tmux socket dir and inbox location",
       (plist["EnvironmentVariables"].get("TMUX_TMPDIR"), plist["EnvironmentVariables"].get("PR_WATCH_DB")),
       (str(W), str(W / "inbox.db")))
 check("service errors go beside the inbox", plist["StandardErrorPath"], str(W / "poll-errors.log"))
+out = subprocess.run([sys.executable, PW, "service", "print"], env=dict(env, XDG_STATE_HOME=str(W / "xdg")),
+                     capture_output=True, text=True)
+check("service keeps every pr-watch location override",
+      {k: v for k, v in plistlib.loads(out.stdout.encode())["EnvironmentVariables"].items() if k != "PATH"},
+      {"TMUX_TMPDIR": str(W), "XDG_STATE_HOME": str(W / "xdg"), "PR_WATCH_DB": str(W / "inbox.db"),
+       "PR_WATCH_TMUX_SOCKETS": str(W / "no-server")})
 (W / "bin2").mkdir()
 for name in ("claude", "tmux"):
     shutil.copy(W / "bin" / name, W / "bin2" / name)
@@ -484,6 +492,15 @@ if sys.platform == "darwin":
     check("install replaces any loaded copy, then loads the agent", (out.returncode, lines),
           (0, [f"bootout gui/{uid}/cc-loadout.pr-watch", f"bootstrap gui/{uid} {agent}"]))
     check("install writes the printed plist", plistlib.loads(agent.read_bytes()), plist)
+    (W / "bin3").mkdir()
+    for name in ("claude", "tmux", "launchctl"):
+        shutil.copy(W / "bin" / name, W / "bin3" / name)
+    nogh = dict(senv, PATH=f"{W / 'bin3'}:/usr/bin:/bin")
+    assert shutil.which("launchctl", path=nogh["PATH"]) == str(W / "bin3" / "launchctl")
+    (W / "launchctl-calls").unlink(missing_ok=True)
+    out = subprocess.run([sys.executable, PW, "service", "install"], env=nogh, capture_output=True, text=True)
+    check("an install that can't build the plist leaves the loaded agent alone",
+          (out.returncode, "gh not found" in out.stderr, (W / "launchctl-calls").exists()), (1, True, False))
     (W / "launchctl-fail").write_text("")
     out, lines = service("install")
     check("a failed bootstrap is reported", (out.returncode, "Bootstrap failed: 5" in out.stderr), (1, True))
