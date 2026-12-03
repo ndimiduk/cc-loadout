@@ -15,9 +15,10 @@ AGENT_FILES := $(notdir $(wildcard agents/*.md))
 REPO_DIR := $(shell readlink -f $(CURDIR))
 # Skill prefix: skills install as <prefix><name> under each target's skills/ dir.
 SKILL_PREFIX := ndimiduk:
-# CLI tools shared by skills, linked into BIN_DIR regardless of target.
+# CLI tools that skills and sessions call by bare name, linked into BIN_DIR
+# regardless of target. Paths are relative to the repo root.
 BIN_DIR ?= $(HOME)/.local/bin
-BINS := session-transcripts/session-tx research-lint/rklint
+BINS := skills/session-transcripts/session-tx skills/research-lint/rklint tools/pr-watch
 
 # ---------------------------------------------------------------------------
 # Meta-targets: install/uninstall every supported destination.
@@ -131,13 +132,13 @@ $(eval $(call LINK_RULES,shared,$(SHARED_USER),,skills,))
 install-pi: install-shared
 install-codex: install-shared
 
-# CLI tools shared by skills, linked into BIN_DIR (target-independent).
+# The BINS tools, linked into BIN_DIR (target-independent).
 install-bins:
 	@mkdir -p "$(BIN_DIR)"
 	@for bin in $(BINS); do \
 	  name="$$(basename "$$bin")"; \
 	  target="$(BIN_DIR)/$$name"; \
-	  src="$(REPO_DIR)/skills/$$bin"; \
+	  src="$(REPO_DIR)/$$bin"; \
 	  if [ -L "$$target" ]; then \
 	    existing="$$(readlink -f "$$target")"; \
 	    if [ "$$existing" = "$$src" ]; then \
@@ -158,7 +159,7 @@ uninstall-bins:
 	@for bin in $(BINS); do \
 	  name="$$(basename "$$bin")"; \
 	  target="$(BIN_DIR)/$$name"; \
-	  src="$(REPO_DIR)/skills/$$bin"; \
+	  src="$(REPO_DIR)/$$bin"; \
 	  if [ -L "$$target" ] && [ "$$(readlink -f "$$target")" = "$$src" ]; then \
 	    echo "unlink   bin/$$name"; \
 	    rm "$$target"; \

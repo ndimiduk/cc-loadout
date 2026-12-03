@@ -359,7 +359,8 @@ setw -ga window-status-format '#{?#{@pr_watch}, #{E:@pr-glyph},}'
 setw -ga window-status-current-format '#{?#{@pr_watch}, #{E:@pr-glyph},}'
 ```
 
-On macOS, run the poller every minute as a launchd agent, from a shell where
+`make install-bins` links `pr-watch` into `~/.local/bin`, so sessions can run it
+by name. On macOS, run the poller every minute as a launchd agent, from a shell where
 `gh`, `claude` and `tmux` are on `PATH`:
 
 ```

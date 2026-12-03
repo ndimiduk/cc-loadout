@@ -63,8 +63,9 @@ To stay on one release, add the marketplace at its tag:
 `ndimiduk/cc-loadout#v1.0.1` for Claude Code, `--ref v1.0.1` for Codex.
 
 The `session-transcripts` and `research-lint` skills call the `session-tx` and
-`rklint` scripts they bundle by bare name, so put those on your `PATH`: clone
-the repo and run `make install-bins`.
+`rklint` scripts they bundle by bare name, and Claude Code sessions run
+`tools/pr-watch` as `pr-watch`, so put those on your `PATH`: clone the repo and
+run `make install-bins`.
 
 ### Everything else, or editing the skills
 
@@ -85,7 +86,7 @@ adding skills. The aggregate target installs every destination:
   each skill is listed once.
 - Pi: `~/.pi/agent/agents/` and `~/.pi/agent/AGENTS.md`
 - Codex: `~/.codex/AGENTS.md`. Codex's `config.toml` isn't installed from here.
-- Shared CLI tools: `~/.local/bin/session-tx` and `~/.local/bin/rklint`
+- Shared CLI tools: `~/.local/bin/session-tx`, `~/.local/bin/rklint` and `~/.local/bin/pr-watch`
 
 Use `make install-claude`, `make install-pi`, or `make install-codex` to install
 for one agent runtime. Override the destination when needed, for example:
