@@ -440,15 +440,28 @@ check("each PR asked for once", sorted(asked, key=int), sorted(["2"] + [str(n) f
 check("every PR polled", out.stdout.strip(), "23 PRs polled, 0 new events, 0 windows marked")
 
 # Logs past the limit move aside at the start of a poll; smaller ones stay.
-big, small = W / "poll-errors.log", W / "pr-watch.log"
-big.write_text("x" * 1_000_001)
-small.write_text("recent\n")
-(W / "poll-errors.log.1").write_text("older\n")
+for name in ("poll-errors.log", "pr-watch.log"):
+    (W / name).write_text("x" * 1_000_001)
+    (W / f"{name}.1").write_text("older\n")
 poll()
-check("a log over the limit moves to .1, replacing the older one",
-      ((W / "poll-errors.log.1").stat().st_size, big.exists()), (1_000_001, False))
-check("a log under the limit stays", (small.exists() and small.read_text().startswith("recent"),
-      (W / "pr-watch.log.1").exists()), (True, False))
+check("both logs over the limit move to .1, replacing the older one",
+      [((W / f"{n}.1").stat().st_size, (W / n).exists()) for n in ("poll-errors.log", "pr-watch.log")],
+      [(1_000_001, False)] * 2)
+for name in ("poll-errors.log", "pr-watch.log"):
+    (W / f"{name}.1").unlink()
+    (W / name).write_text("x" * 1_000_000)
+poll()
+check("a log at the limit stays", [((W / n).exists(), (W / f"{n}.1").exists())
+                                   for n in ("poll-errors.log", "pr-watch.log")], [(True, False)] * 2)
+# An inbox that can't open still rotates, since the job's stderr gets its traceback each minute.
+bad = W / "bad"
+bad.mkdir()
+(bad / "inbox.db").write_text("not a database " * 10)
+(bad / "poll-errors.log").write_text("x" * 1_000_001)
+out = subprocess.run([sys.executable, PW, "poll"], env=dict(env, PR_WATCH_DB=str(bad / "inbox.db")),
+                     capture_output=True, text=True)
+check("a poll whose inbox won't open still rotates", (out.returncode != 0, (bad / "poll-errors.log.1").exists()),
+      (True, True))
 
 # The launchd agent: fixed paths and environment, since launchd starts jobs bare.
 out = pw("service", "print")

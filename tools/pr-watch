@@ -683,8 +683,9 @@ def poll(conn: sqlite3.Connection) -> tuple[list[dict], int]:
 
 def cmd_poll(opts) -> int:
     """Ask GitHub about every subscribed PR, record what changed, and mark windows."""
-    conn = connect()
+    # Before connect(), so an inbox that fails to open every minute still rotates.
     rotate_logs()
+    conn = connect()
     observations, failures = poll(conn)
     if opts.print:
         for o in observations:
