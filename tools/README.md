@@ -376,6 +376,8 @@ interpreter, this script's path, the directories holding `gh`, `claude` and
 from the checkout the job should keep running from, with `TMUX_TMPDIR` set if
 your tmux sockets aren't in `/tmp`; `service print` shows what will be written. Run it
 again after any of those move. Errors go to `poll-errors.log` beside the inbox.
+Each `poll` moves a log over 1 MB, this one or `pr-watch.log`, to `<name>.1`, so
+each takes at most about 2 MB.
 Elsewhere, run `pr-watch poll` every minute from a systemd timer or cron with
 the same environment.
 

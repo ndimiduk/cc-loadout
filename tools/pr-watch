@@ -69,6 +69,8 @@ TERMINAL_KINDS = {"merged", "closed"}
 TMUX_TIMEOUT = 2
 AGENTS_TIMEOUT = 10
 BODY_LIMIT = 4000
+LOG_LIMIT = 1_000_000
+LOGS = ("pr-watch.log", "poll-errors.log")
 CLIP_DEPTH = 32
 GH_TIMEOUT = 60
 POLL_CHUNK = 20
@@ -172,9 +174,26 @@ def transaction(conn: sqlite3.Connection):
     conn.execute("COMMIT")
 
 
+def rotate_logs() -> None:
+    """Move each log past LOG_LIMIT bytes to <name>.1, replacing the previous one.
+
+    poll runs every minute, so a failure that persists (gh logged out, a PR
+    that can't be read) would otherwise grow the logs without bound. launchd
+    reopens poll-errors.log for each run, so a rename is safe while it is set
+    as the job's stderr.
+    """
+    for name in LOGS:
+        path = db_path().parent / name
+        try:
+            if path.stat().st_size > LOG_LIMIT:
+                os.replace(path, path.with_name(name + ".1"))
+        except OSError:
+            pass
+
+
 def log(message: str) -> None:
     try:
-        path = db_path().parent / "pr-watch.log"
+        path = db_path().parent / LOGS[0]
         with open(path, "a") as f:
             f.write(f"{datetime.datetime.now().isoformat(timespec='seconds')} {message}\n")
     except OSError:
@@ -665,6 +684,7 @@ def poll(conn: sqlite3.Connection) -> tuple[list[dict], int]:
 def cmd_poll(opts) -> int:
     """Ask GitHub about every subscribed PR, record what changed, and mark windows."""
     conn = connect()
+    rotate_logs()
     observations, failures = poll(conn)
     if opts.print:
         for o in observations:
@@ -785,7 +805,7 @@ def service_plist() -> dict:
         "RunAtLoad": True,
         "ProcessType": "Background",
         "StandardOutPath": "/dev/null",
-        "StandardErrorPath": str(db_path().parent / "poll-errors.log"),
+        "StandardErrorPath": str(db_path().parent / LOGS[1]),
     }
 
 

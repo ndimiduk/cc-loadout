@@ -439,6 +439,17 @@ check("22 github.com PRs take two queries", len(github), 2)
 check("each PR asked for once", sorted(asked, key=int), sorted(["2"] + [str(n) for n in range(1, 22)], key=int))
 check("every PR polled", out.stdout.strip(), "23 PRs polled, 0 new events, 0 windows marked")
 
+# Logs past the limit move aside at the start of a poll; smaller ones stay.
+big, small = W / "poll-errors.log", W / "pr-watch.log"
+big.write_text("x" * 1_000_001)
+small.write_text("recent\n")
+(W / "poll-errors.log.1").write_text("older\n")
+poll()
+check("a log over the limit moves to .1, replacing the older one",
+      ((W / "poll-errors.log.1").stat().st_size, big.exists()), (1_000_001, False))
+check("a log under the limit stays", (small.exists() and small.read_text().startswith("recent"),
+      (W / "pr-watch.log.1").exists()), (True, False))
+
 # The launchd agent: fixed paths and environment, since launchd starts jobs bare.
 out = pw("service", "print")
 plist = plistlib.loads(out.stdout.encode())
