@@ -3,9 +3,10 @@
 
 Sessions subscribe to PRs; an event source writes what it observes into a
 SQLite inbox, and each tmux window running a session with unread events shows
-a marker. Nothing starts a Claude turn: PR text can be written by anyone who
-can comment, so it is read only in a turn the user starts, by running
-`pr-watch inbox`. See tools/README.md.
+a marker. PR text can be written by anyone who can comment, so nothing starts
+a Claude turn unless the session runs `pr-watch wait` and the PR is under a
+wake prefix the user added; otherwise it is read only in a turn the user
+starts, by running `pr-watch inbox`. See tools/README.md.
 """
 
 from __future__ import annotations
@@ -27,7 +28,19 @@ import sys
 import time
 from pathlib import Path
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+# Added in version 3: PR URL prefixes whose events may wake a waiting
+# session, and the events each session's `wait` has reported.
+WAKE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS wake_prefixes (
+    prefix TEXT PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS reports (
+    session_id TEXT NOT NULL,
+    seq        INTEGER NOT NULL,
+    PRIMARY KEY (session_id, seq)
+);
+"""
 SCHEMA = """
 CREATE TABLE subscriptions (
     session_id TEXT NOT NULL,
@@ -59,7 +72,7 @@ CREATE TABLE deliveries (
     delivered_at REAL NOT NULL,
     PRIMARY KEY (session_id, seq)
 );
-"""
+""" + WAKE_SCHEMA
 
 MARKER = "@pr_watch"
 SERVICE_LABEL = "cc-loadout.pr-watch"
@@ -153,13 +166,16 @@ def migrate(conn: sqlite3.Connection, version: int) -> None:
     if version > SCHEMA_VERSION:
         raise SystemExit(f"{db_path()} has schema {version}; this pr-watch knows {SCHEMA_VERSION}")
     if version == 0:
-        for statement in SCHEMA.split(";"):
-            if statement.strip():
-                conn.execute(statement)
-    elif version == 1:
-        # Version 1 registered messaging sockets for a doorbell; sessions are
-        # now found from the live process list instead.
-        conn.execute("DROP TABLE IF EXISTS sessions")
+        statements = SCHEMA
+    else:
+        if version == 1:
+            # Version 1 registered messaging sockets for a doorbell; sessions are
+            # now found from the live process list instead.
+            conn.execute("DROP TABLE IF EXISTS sessions")
+        statements = WAKE_SCHEMA
+    for statement in statements.split(";"):
+        if statement.strip():
+            conn.execute(statement)
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
@@ -385,6 +401,7 @@ def unsubscribe(conn: sqlite3.Connection, session: str, url: str) -> None:
     # was recorded about it has no reader left.
     conn.execute("DELETE FROM prs WHERE pr_url = ?", (url,))
     conn.execute("DELETE FROM deliveries WHERE seq IN (SELECT seq FROM events WHERE pr_url = ?)", (url,))
+    conn.execute("DELETE FROM reports WHERE seq IN (SELECT seq FROM events WHERE pr_url = ?)", (url,))
     conn.execute("DELETE FROM events WHERE pr_url = ?", (url,))
 
 
@@ -838,6 +855,86 @@ def cmd_service(opts) -> int:
     return 0
 
 
+def wake_prefix(value: str) -> str:
+    """host/owner[/repo...] in the canonical PR URL's case, from a URL or a bare prefix."""
+    prefix = re.sub(r"^https?://", "", value.strip(), flags=re.I).strip("/").lower()
+    if prefix.count("/") < 1 or any(not part for part in prefix.split("/")):
+        raise SystemExit(f"not a host/owner prefix: {value!r}")
+    return prefix
+
+
+def wakes(url: str, prefixes: list[str]) -> bool:
+    path = re.sub(r"^https?://", "", url)
+    return any(path == p or path.startswith(p + "/") for p in prefixes)
+
+
+def cmd_wake(opts) -> int:
+    """Manage the PR URL prefixes whose events may wake a session running `wait`."""
+    conn = connect()
+    if opts.action == "list":
+        for (prefix,) in conn.execute("SELECT prefix FROM wake_prefixes ORDER BY prefix"):
+            print(prefix)
+        return 0
+    if not opts.prefix:
+        raise SystemExit(f"wake {opts.action} needs at least one prefix")
+    prefixes = [wake_prefix(p) for p in opts.prefix]
+    with transaction(conn):
+        for prefix in prefixes:
+            if opts.action == "add":
+                conn.execute("INSERT OR IGNORE INTO wake_prefixes (prefix) VALUES (?)", (prefix,))
+            else:
+                conn.execute("DELETE FROM wake_prefixes WHERE prefix = ?", (prefix,))
+    return 0
+
+
+def cmd_wait(opts) -> int:
+    """Block until this session has new events that ask for attention on a PR under a wake prefix.
+
+    Meant to run as a background command: Claude Code resumes the session when
+    it exits. It prints only kinds and PR URLs, never PR text, and each event
+    is reported by one `wait`, so a session that re-arms without reading its
+    inbox isn't woken again for the same events.
+    """
+    session = current_session(opts)
+    conn = connect()
+    while True:
+        prefixes = [p for (p,) in conn.execute("SELECT prefix FROM wake_prefixes")]
+        # A merged PR isn't polled any more, and its merge doesn't wake, so an
+        # unread merge would otherwise keep the wait running for good.
+        # Read before the events: a poll records a PR's last events with its
+        # merge, so a merge seen here can't hide events recorded with it.
+        watched = [
+            url for (url,) in conn.execute(
+                """SELECT pr_url FROM subscriptions s WHERE session_id = ? AND NOT EXISTS (
+                       SELECT 1 FROM events e WHERE e.pr_url = s.pr_url AND e.kind = 'merged')""", (session,))
+            if wakes(url, prefixes)
+        ]
+        # Per event, not a high-water mark: an older unread event can become
+        # eligible later (a prefix added, a head moved back) and must still wake.
+        reported = {seq for (seq,) in conn.execute("SELECT seq FROM reports WHERE session_id = ?", (session,))}
+        new = [
+            e for e in pending(conn, session)
+            if e["live"] and e["seq"] not in reported and e["kind"] in ATTENTION_KINDS
+            and wakes(e["pr_url"], prefixes)
+        ]
+        if new:
+            with transaction(conn):
+                conn.executemany("INSERT OR IGNORE INTO reports (session_id, seq) VALUES (?, ?)",
+                                 [(session, e["seq"]) for e in new])
+            noun = "event asks" if len(new) == 1 else "events ask"
+            print(f"pr-watch: {len(new)} new {noun} for attention:")
+            for e in new:
+                print(f"  {e['kind']} {e['pr_url']}")
+            print("Run `pr-watch inbox` to read them, then start `pr-watch wait` again in the background "
+                  "to keep watching.")
+            return 0
+        if not watched:
+            print("pr-watch wait: none of this session's open PRs is under a wake prefix (see `pr-watch wake list`); "
+                  "nothing to wait for", file=sys.stderr)
+            return 1
+        time.sleep(opts.interval)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--session", help="Claude session id (default: $CLAUDE_CODE_SESSION_ID)")
@@ -850,6 +947,11 @@ def main() -> int:
     sub.add_parser("ingest", help="record source observations from stdin (JSON lines) and mark windows")
     poll = sub.add_parser("poll", help="ask GitHub about every subscribed PR, record what changed, mark windows")
     poll.add_argument("--print", action="store_true", help="print the observations as ingest lines instead")
+    wake = sub.add_parser("wake", help="manage the PR URL prefixes whose events may wake a waiting session")
+    wake.add_argument("action", choices=("add", "rm", "list"))
+    wake.add_argument("prefix", nargs="*", help="host/owner or host/owner/repo, e.g. github.com/example")
+    wait = sub.add_parser("wait", help="block until this session has new events that ask for attention")
+    wait.add_argument("--interval", type=float, default=5, help="seconds between checks of the inbox (default 5)")
     service = sub.add_parser("service", help="print, install or remove the launchd agent that runs poll (macOS)")
     service.add_argument("action", choices=("print", "install", "uninstall"))
     inbox = sub.add_parser("inbox", help="show new events and mark them read")
@@ -863,6 +965,8 @@ def main() -> int:
         "poll": cmd_poll,
         "inbox": cmd_inbox,
         "service": cmd_service,
+        "wake": cmd_wake,
+        "wait": cmd_wait,
     }[opts.command](opts)
 
 

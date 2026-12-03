@@ -220,9 +220,11 @@ success, merge), the same filled-or-hollow rule as claude-tmux-state's `●`/`�
 You read them by running `pr-watch inbox` in the session, which takes its
 events off the count.
 
-Nothing starts a Claude turn. On a public repository anyone can comment, so PR
-text is untrusted input to a session that can push, post and read your files.
-Reading it only in a turn you start keeps you there when it is read. `inbox`
+Nothing starts a Claude turn unless the session runs `pr-watch wait` and the PR
+is under a wake prefix you added (see [Waking a session](#waking-a-session)).
+On a public repository anyone can comment, so PR text is untrusted input to a
+session that can push, post and read your files. Reading it only in a turn you
+start keeps you there when it is read. `inbox`
 also fences every event's data: it is JSON-encoded (so it carries no raw
 newlines, control or bidirectional-override characters), long bodies are
 truncated, and each block sits between markers with a token made fresh per call,
@@ -278,6 +280,7 @@ pr-watch add https://github.com/o/r/pull/1   # this session ($CLAUDE_CODE_SESSIO
 pr-watch list [--all]
 pr-watch inbox [--peek]
 pr-watch poll [--print]                      # every subscribed PR, all sessions
+pr-watch wait                                # block until this session has news to act on
 pr-watch rm https://github.com/o/r/pull/1
 ```
 
@@ -340,10 +343,35 @@ decides nothing, since an account can be compromised. Each poll reads the most
 recent 50 reviews, comments and review threads (20 comments each) and the
 head's first 100 checks.
 
+### Waking a session
+
+The marker tells you; `wait` tells the session. It blocks until the session has
+new events that ask for attention (the `◆` kinds) on a PR under a wake prefix,
+prints their kinds and PR URLs, and exits. Run as a background command, its exit
+resumes the session, which reads the events with `inbox` and starts `wait`
+again. Each event is reported by one `wait`, so re-arming without reading
+doesn't wake the session again for the same events. `wait` exits with status 1
+when none of the session's open PRs is under a wake prefix; a merged PR counts
+as done.
+
+```
+pr-watch wake add github.com/example     # host/owner or host/owner/repo
+pr-watch wake list
+pr-watch wake rm github.com/example
+pr-watch wait [--interval 5]             # this session; seconds between checks
+```
+
+Prefixes start empty, so nothing wakes until you add one, and they match whole
+path segments (`github.com/ex` does not match `github.com/example`). A woken
+turn runs with nobody watching and reads PR text that anyone who can comment
+may have written, so add only owners or repositories whose commenters you
+trust, and consider `ask` permission rules for pushes and posts.
+
 ### Tests
 
 `tools/tests/pr-watch-poll.py` runs `poll` against a fake `gh` serving fixture
-PRs; `tools/tests/pr-watch-locate.sh` runs the window markers and the inbox
+PRs; `tools/tests/pr-watch-wait.py` runs `wake` and `wait` against events fed
+through `ingest`; and `tools/tests/pr-watch-locate.sh` runs the window markers and the inbox
 envelope against throwaway tmux servers and a fake `claude agents`. Each keeps
 its inbox, sockets and fakes in a temporary directory, and exits non-zero on a
 failed assertion.
