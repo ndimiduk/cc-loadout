@@ -119,7 +119,10 @@ write a comment explaining the WHY. Don't bother explaining WHAT the code is doi
 
 To learn about activity on a pull request you opened or are working on, run
 `pr-wait <pr-url> --timeout 6h` as a background command (`run_in_background`)
-instead of polling. Claude Code resumes the session when it exits. Background
+instead of polling. Claude Code resumes the session when it exits. It reports
+only what changes after its own first read, so re-read the PR once it is
+running, including the first time: a review or comment that lands before it
+starts, such as a fast reply to a review request, never wakes it. Background
 commands end with the session, so after a resume start it again.
 
 - Start it unprompted only for PRs in repositories your instructions name as
