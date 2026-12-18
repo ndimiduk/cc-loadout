@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""Wait until a pull request changes, then exit naming the kinds of change.
+
+A stand-in for `gh event listen` where its stream doesn't deliver. It reads the
+PR with the user's `gh` login once a minute and exits when it sees a new review,
+conversation comment or inline review comment from someone else, a state change
+(merged, closed, reopened, draft), a new conflict, a check failure, or the
+checks settling. It prints one kind per line and never the text, so the caller
+re-reads the PR itself. Nothing is stored between runs. See tools/README.md.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+EXIT_TIMEOUT = 8  # `gh event listen --timeout` exits with 8 too
+EXIT_NOTHING = 3
+GH_TIMEOUT = 60
+GH_AUTH_EXIT = 4
+FAILED = {"FAILURE", "ERROR", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"}
+STATUS_PENDING = {"PENDING", "EXPECTED"}
+PERMANENT = {"NOT_FOUND", "FORBIDDEN"}
+KINDS = ("state", "review", "comment", "review_comment", "conflict", "check_failed", "checks")
+PR_URL = re.compile(r"https?://([^/\s]+)/([^/\s]+)/([^/\s]+)/pull/(\d+)(?:[/?#]\S*)?$")
+DURATION = re.compile(r"(\d+(?:\.\d+)?)(h|m|s)")
+QUERY = """
+query($owner: String!, $repo: String!, $number: Int!) {
+  viewer { login }
+  repository(owner: $owner, name: $repo) { pullRequest(number: $number) {
+    state isDraft headRefOid mergeable
+    reviews(last: 100) { nodes { id state submittedAt lastEditedAt author { login } } }
+    comments(last: 100) { nodes { id createdAt lastEditedAt author { login } } }
+    reviewThreads(last: 100) { nodes {
+      comments(last: 50) { nodes { id createdAt lastEditedAt author { login } } } } }
+    commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) { nodes {
+      __typename
+      ... on CheckRun { databaseId status conclusion completedAt }
+      ... on StatusContext { context state createdAt updatedAt }
+    } } } } } }
+  } }
+}
+"""
+
+
+class GhError(Exception):
+    def __init__(self, message: str, permanent: bool = False):
+        super().__init__(message)
+        self.permanent = permanent
+
+
+def parse_duration(text: str) -> float:
+    """Seconds in a Go-style duration such as 90s, 30m or 1h30m."""
+    pos, total = 0, 0.0
+    for m in DURATION.finditer(text):
+        if m.start() != pos:
+            break
+        total += float(m.group(1)) * {"h": 3600, "m": 60, "s": 1}[m.group(2)]
+        pos = m.end()
+    if pos != len(text) or pos == 0:
+        raise argparse.ArgumentTypeError(f"invalid duration {text!r}: use forms like 90s, 30m, 6h, 1h30m")
+    return total
+
+
+def gh_pr(host: str, owner: str, repo: str, number: int) -> tuple[dict, str]:
+    """The PR's current state and the viewer's login."""
+    args = [shutil.which("gh") or "gh", "api", "graphql", "--hostname", host,
+            "-f", f"query={QUERY}", "-f", f"owner={owner}", "-f", f"repo={repo}", "-F", f"number={number}"]
+    try:
+        out = subprocess.run(args, capture_output=True, text=True, timeout=GH_TIMEOUT)
+    except OSError as e:
+        raise GhError(str(e), permanent=True)
+    except subprocess.TimeoutExpired as e:
+        raise GhError(str(e))
+    # Not logged in, bad credentials, or no such PR won't fix themselves; anything else may.
+    auth = out.returncode == GH_AUTH_EXIT or "HTTP 401" in out.stderr
+    try:
+        result = json.loads(out.stdout)
+    except ValueError:
+        raise GhError(out.stderr.strip() or f"gh exit {out.returncode}", permanent=auth)
+    data = result.get("data") if isinstance(result, dict) else None
+    pr = ((data or {}).get("repository") or {}).get("pullRequest")
+    if not pr:
+        errors = [e for e in (result.get("errors") if isinstance(result, dict) else None) or [] if isinstance(e, dict)]
+        messages = [e["message"] for e in errors if e.get("message")]
+        raise GhError("; ".join(messages) or out.stderr.strip() or f"gh exit {out.returncode}",
+                      permanent=auth or any(e.get("type") in PERMANENT for e in errors))
+    return pr, ((data.get("viewer") or {}).get("login") or "")
+
+
+def author(node: dict) -> str:
+    return (node.get("author") or {}).get("login") or "ghost"
+
+
+def snapshot(pr: dict, viewer: str) -> dict:
+    """What the comparison needs from one read. Edits count as new, since some bots report by editing."""
+    def keys(nodes, stamp):
+        return {f"{n['id']}:{n.get('lastEditedAt') or n.get(stamp)}" for n in nodes if author(n) != viewer}
+
+    reviews = [r for r in pr["reviews"]["nodes"] if r.get("state") != "PENDING"]
+    inline = [c for t in pr["reviewThreads"]["nodes"] for c in t["comments"]["nodes"]]
+    commits = pr["commits"]["nodes"]
+    rollup = (commits[0]["commit"].get("statusCheckRollup") if commits else None) or {}
+    failed, running = set(), 0
+    for ctx in (rollup.get("contexts") or {}).get("nodes") or []:
+        if ctx.get("__typename") == "CheckRun":
+            running += ctx.get("status") != "COMPLETED"
+            if ctx.get("conclusion") in FAILED:
+                failed.add(f"run:{ctx.get('databaseId')}:{ctx.get('completedAt')}")
+        elif ctx.get("__typename") == "StatusContext":
+            running += ctx.get("state") in STATUS_PENDING
+            if ctx.get("state") in FAILED:
+                failed.add(f"status:{ctx.get('context')}:{ctx.get('updatedAt') or ctx.get('createdAt')}")
+    return {
+        "state": (pr["state"], bool(pr.get("isDraft"))),
+        "review": keys(reviews, "submittedAt"),
+        "comment": keys(pr["comments"]["nodes"], "createdAt"),
+        "review_comment": keys(inline, "createdAt"),
+        "mergeable": pr.get("mergeable"),
+        "failed": failed,
+        # GitHub marks the rollup FAILURE at the first failure, while other checks still run,
+        # so the checks have settled only once none is running.
+        # A head can have more contexts than one read returns, so a pending rollup also counts.
+        "checks": (pr.get("headRefOid"), rollup.get("state"),
+                   bool(rollup) and not running and rollup.get("state") not in STATUS_PENDING),
+    }
+
+
+def changes(old: dict, new: dict) -> list[str]:
+    found = set()
+    if new["state"] != old["state"]:
+        found.add("state")
+    for kind in ("review", "comment", "review_comment"):
+        if new[kind] - old[kind]:
+            found.add(kind)
+    if new["mergeable"] == "CONFLICTING" and old["mergeable"] != "CONFLICTING":
+        found.add("conflict")
+    if new["failed"] - old["failed"]:
+        found.add("check_failed")
+    if new["checks"] != old["checks"] and new["checks"][2]:
+        found.add("checks")
+    return [k for k in KINDS if k in found]
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="pr-wait", description=__doc__.split("\n\n")[0])
+    ap.add_argument("url", help="pull request URL, e.g. https://github.com/OWNER/REPO/pull/N")
+    ap.add_argument("--timeout", type=parse_duration, help=f"give up after this long (e.g. 6h), exiting {EXIT_TIMEOUT}")
+    ap.add_argument("--interval", type=parse_duration, default=60.0, help="time between reads (default 1m)")
+    opts = ap.parse_args()
+    m = PR_URL.match(opts.url)
+    if not m:
+        ap.error(f"not a pull request URL: {opts.url}")
+    host, owner, repo, number = m.group(1), m.group(2), m.group(3), int(m.group(4))
+    deadline = None if opts.timeout is None else time.monotonic() + opts.timeout
+
+    last, error = None, None
+    while True:
+        try:
+            pr, viewer = gh_pr(host, owner, repo, number)
+        except GhError as e:
+            if e.permanent:
+                print(f"pr-wait: cannot read {opts.url}: {e}", file=sys.stderr)
+                return 1
+            error = e
+        else:
+            now = snapshot(pr, viewer)
+            if last is None:
+                if pr["state"] == "MERGED":
+                    print(f"pr-wait: {opts.url} is merged; nothing to wait for", file=sys.stderr)
+                    return EXIT_NOTHING
+                # The caller's read before this run may be older than this first good read.
+                if error is not None:
+                    print(f"pr-wait: the first read of {opts.url} failed; re-read the PR", file=sys.stderr)
+                    return 0
+            else:
+                # A mergeable state GitHub hasn't computed yet says nothing; keep the last known one.
+                if now["mergeable"] == "UNKNOWN":
+                    now["mergeable"] = last["mergeable"]
+                found = changes(last, now)
+                if found:
+                    print("\n".join(found))
+                    return 0
+            last, error = now, None
+        pause = opts.interval
+        if deadline is not None:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                if error is not None:
+                    print(f"pr-wait: the last read of {opts.url} failed: {error}", file=sys.stderr)
+                return EXIT_TIMEOUT
+            pause = min(pause, left)
+        time.sleep(pause)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

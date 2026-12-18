@@ -18,7 +18,7 @@ SKILL_PREFIX := ndimiduk:
 # CLI tools that skills and sessions call by bare name, linked into BIN_DIR
 # regardless of target. Paths are relative to the repo root.
 BIN_DIR ?= $(HOME)/.local/bin
-BINS := skills/session-transcripts/session-tx skills/research-lint/rklint tools/pr-watch
+BINS := skills/session-transcripts/session-tx skills/research-lint/rklint tools/pr-wait
 
 # ---------------------------------------------------------------------------
 # Meta-targets: install/uninstall every supported destination.
